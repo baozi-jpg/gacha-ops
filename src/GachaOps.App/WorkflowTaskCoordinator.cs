@@ -53,9 +53,11 @@ internal sealed class WorkflowTaskCoordinator
             Channel = row.Channel
         }));
 
-    public List<WorkflowTaskRow> RowsForChannel(int channel) => Rows
-        .Where(row => row.Channel == (channel == 2 ? 2 : 1))
-        .ToList();
+    public List<WorkflowTaskRow> RowsForChannel(int channel)
+    {
+        var normalizedChannel = WorkflowTaskPlan.NormalizeChannel(channel);
+        return Rows.Where(row => row.Channel == normalizedChannel).ToList();
+    }
 
     public bool MoveToChannel(WorkflowTaskRow row, int targetChannel, int targetIndex)
     {
@@ -74,7 +76,7 @@ internal sealed class WorkflowTaskCoordinator
         _isUpdatingLayout = true;
         try
         {
-            row.Channel = targetChannel == 2 ? 2 : 1;
+            row.Channel = target.First(task => task.ToolId == row.ToolId).Channel;
             for (var targetGlobalIndex = 0; targetGlobalIndex < target.Count; targetGlobalIndex++)
             {
                 var targetRow = Rows.First(item => item.ToolId == target[targetGlobalIndex].ToolId);
@@ -176,7 +178,7 @@ internal sealed class WorkflowTaskRow : INotifyPropertyChanged
         FallbackBackground = fallbackBackground;
         FallbackForeground = fallbackForeground;
         _isEnabled = isEnabled;
-        _channel = channel == 2 ? 2 : 1;
+        _channel = WorkflowTaskPlan.NormalizeChannel(channel);
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -202,7 +204,7 @@ internal sealed class WorkflowTaskRow : INotifyPropertyChanged
     public int Channel
     {
         get => _channel;
-        set => SetField(ref _channel, value == 2 ? 2 : 1);
+        set => SetField(ref _channel, WorkflowTaskPlan.NormalizeChannel(value));
     }
 
     public string Profile

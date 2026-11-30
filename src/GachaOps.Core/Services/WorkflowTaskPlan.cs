@@ -4,6 +4,8 @@ namespace GachaOps.Core.Services;
 
 public static class WorkflowTaskPlan
 {
+    public static int NormalizeChannel(int channel) => channel == 2 ? 2 : 1;
+
     public static IReadOnlyList<WorkflowTaskSetting> CreateSnapshot(
         IEnumerable<WorkflowTaskSetting> tasks)
     {
@@ -18,7 +20,7 @@ public static class WorkflowTaskPlan
                 continue;
             }
 
-            snapshot.Add(task with { Channel = task.Channel == 2 ? 2 : 1 });
+            snapshot.Add(task with { Channel = NormalizeChannel(task.Channel) });
         }
 
         return snapshot;
@@ -42,7 +44,7 @@ public static class WorkflowTaskPlan
             throw new ArgumentOutOfRangeException(nameof(toolId), toolId, "工作流中不存在该工具。");
         }
 
-        targetChannel = targetChannel == 2 ? 2 : 1;
+        targetChannel = NormalizeChannel(targetChannel);
         if (snapshot[sourceIndex].Channel == targetChannel)
         {
             var currentChannelRows = snapshot.Where(task => task.Channel == targetChannel).ToArray();
