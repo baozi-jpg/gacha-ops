@@ -5,9 +5,12 @@
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         ResizeMode="NoResize" ShowInTaskbar="False" WindowStartupLocation="CenterOwner"
         UseLayoutRounding="True" SnapsToDevicePixels="True">
-    <Border Margin="28" Padding="28" Background="{StaticResource PageBackground}"
-            BorderBrush="{StaticResource BorderBrush}" BorderThickness="1"
-            CornerRadius="6">
+    <Border Margin="24" Padding="26,24" Background="{StaticResource SurfaceBrush}"
+            BorderBrush="{StaticResource StrongBorderBrush}" BorderThickness="1"
+            CornerRadius="10">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="18" ShadowDepth="4" Direction="270" Opacity="0.12" Color="#000000" />
+        </Border.Effect>
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
@@ -16,33 +19,34 @@
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <Border x:Name="IconBadge" Width="56" Height="56" HorizontalAlignment="Center"
-                    Background="{StaticResource PrimaryBrush}" CornerRadius="28">
+            <Border x:Name="IconBadge" Width="44" Height="44" HorizontalAlignment="Center"
+                    Background="#EBF3FC" BorderBrush="#D4E4F7" BorderThickness="1" CornerRadius="22">
                 <TextBlock x:Name="IconGlyph" Text="i" HorizontalAlignment="Center"
-                           VerticalAlignment="Center" Foreground="White" FontSize="25"
+                           VerticalAlignment="Center" Foreground="#1652A2" FontSize="20"
                            FontWeight="SemiBold" FontFamily="Segoe UI Variable Text, Segoe UI" />
             </Border>
 
-            <TextBlock x:Name="DialogTitleText" Grid.Row="1" Margin="0,18,0,0"
+            <TextBlock x:Name="DialogTitleText" Grid.Row="1" Margin="0,14,0,0"
                        HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap"
-                       FontSize="21" FontWeight="SemiBold"
+                       FontSize="17" FontWeight="SemiBold"
                        Foreground="{StaticResource PrimaryTextBrush}" />
 
-            <ScrollViewer x:Name="MessageScrollViewer" Grid.Row="2" Margin="0,14,0,0"
+            <ScrollViewer x:Name="MessageScrollViewer" Grid.Row="2" Margin="0,12,0,0"
                           MaxHeight="320" VerticalScrollBarVisibility="Auto"
                           HorizontalScrollBarVisibility="Disabled">
                 <StackPanel>
-                    <TextBlock x:Name="DialogMessageText" TextWrapping="Wrap"
-                               Foreground="{StaticResource PrimaryTextBrush}" />
+                    <TextBlock x:Name="DialogMessageText" TextWrapping="Wrap" LineHeight="21"
+                               Foreground="{StaticResource BodySecondaryTextBrush}" />
                     <StackPanel x:Name="RerunChoicesPanel" Margin="0,12,0,0" Visibility="Collapsed" />
                 </StackPanel>
             </ScrollViewer>
 
             <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Center">
-                <Button x:Name="CancelButton" Content="取消" Width="112" Visibility="Collapsed"
-                        Margin="0,24,12,0" IsCancel="True" />
-                <Button x:Name="ConfirmButton" Content="确定" Width="112"
-                        Margin="0,24,0,0" HorizontalAlignment="Center" IsDefault="True"
+                <Button x:Name="CancelButton" Content="取消" Width="108" Visibility="Collapsed"
+                        Style="{StaticResource SecondaryButton}"
+                        Margin="0,22,10,0" IsCancel="True" />
+                <Button x:Name="ConfirmButton" Content="确定" Width="108"
+                        Margin="0,22,0,0" HorizontalAlignment="Center" IsDefault="True"
                         Click="ConfirmButton_Click" />
             </StackPanel>
         </Grid>

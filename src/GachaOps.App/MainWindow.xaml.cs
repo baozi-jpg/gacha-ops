@@ -28,6 +28,7 @@ public partial class MainWindow : Window
     private readonly WorkflowTaskCoordinator _workflow = new();
     private readonly ObservableCollection<HistoryRow> _historyRows = [];
     private readonly ObservableCollection<ActivityItem> _activityItems = [];
+    private readonly List<ToolId> _runningTools = [];
     private readonly object _logBufferLock = new();
     private readonly Queue<string> _pendingLogLines = [];
     private readonly Queue<string> _displayedLogLines = [];
@@ -176,11 +177,11 @@ public partial class MainWindow : Window
             var historyRefreshSucceeded = await RefreshHistoryAsync();
             if (historyRefreshSucceeded && profileRefresh.Error is not null)
             {
-                SetFooter(profileRefresh.Error, Color.FromRgb(255, 159, 10));
+                SetFooter(profileRefresh.Error, RunStatePresentation.ToneWarningColor);
             }
             else if (historyRefreshSucceeded)
             {
-                SetFooter("准备就绪", Color.FromRgb(52, 199, 89));
+                SetFooter("准备就绪", RunStatePresentation.ToneSuccessColor);
             }
             RefreshScheduledRegistration();
             _initializationComplete = true;
@@ -194,7 +195,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             RestoreWindowForInteraction();
-            SetFooter("初始化失败", Color.FromRgb(255, 59, 48));
+            SetFooter("初始化失败", RunStatePresentation.ToneErrorColor);
             _crashLogStore.TryWrite("Initialization", exception);
             AppDialog.ShowModal(this, "初始化失败", "请重新打开 GachaOps。", AppDialogKind.Error);
         }
@@ -378,7 +379,7 @@ public partial class MainWindow : Window
         CancelStartupRunButton.IsEnabled = true;
         StartupCountdownSecondsText.Text = ((int)StartupRunDelay.TotalSeconds).ToString();
         StartupCountdownOverlay.Visibility = Visibility.Visible;
-        SetFooter("自动运行即将开始，可打开窗口取消", Color.FromRgb(255, 159, 10));
+        SetFooter("自动运行即将开始，可打开窗口取消", RunStatePresentation.ToneWarningColor);
 
         if (SystemParameters.ClientAreaAnimation)
         {
@@ -443,7 +444,7 @@ public partial class MainWindow : Window
 
         CancelToolUpdateButton.IsEnabled = false;
         ToolUpdateStatusText.Text = "正在取消本次启动";
-        SetFooter("正在取消本次启动", Color.FromRgb(255, 159, 10));
+        SetFooter("正在取消本次启动", RunStatePresentation.ToneWarningColor);
     }
 
     private void ShowToolUpdateActivity(ToolUpdateActivity activity)
@@ -521,7 +522,7 @@ public partial class MainWindow : Window
                     var result = RunWithSettingsAutoSaveSuppressed(refresh);
                     if (result.Error is not null)
                     {
-                        SetFooter(result.Error, Color.FromRgb(255, 59, 48));
+                        SetFooter(result.Error, RunStatePresentation.ToneErrorColor);
                     }
                 }
             }
@@ -574,7 +575,7 @@ public partial class MainWindow : Window
             var profileError = RunWithSettingsAutoSaveSuppressed(RefreshChangedProfilePaths);
             if (profileError is not null)
             {
-                SetFooter(profileError, Color.FromRgb(255, 59, 48));
+                SetFooter(profileError, RunStatePresentation.ToneErrorColor);
             }
             var targetWorkflowRevision = _workflowRevision;
             settings = ReadNormalizedSettingsFromControls();
@@ -614,7 +615,7 @@ public partial class MainWindow : Window
         {
             if (channelChange is { } failedChange)
                 ApplyNotificationChannelToControls(failedChange.Channel, loadFields: false);
-            SetFooter(failureFooterText, Color.FromRgb(255, 59, 48));
+            SetFooter(failureFooterText, RunStatePresentation.ToneErrorColor);
             return null;
         }
         finally
@@ -701,7 +702,7 @@ public partial class MainWindow : Window
             or SettingsRunSaveFailureFooterText
             or SettingsCloseSaveFailureFooterText)
         {
-            SetFooter("准备就绪", Color.FromRgb(52, 199, 89));
+            SetFooter("准备就绪", RunStatePresentation.ToneSuccessColor);
         }
     }
 
@@ -812,7 +813,7 @@ public partial class MainWindow : Window
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            SetFooter("工作流自动保存失败", Color.FromRgb(255, 59, 48));
+            SetFooter("工作流自动保存失败", RunStatePresentation.ToneErrorColor);
             _crashLogStore.TryWrite("WorkflowSettings", exception);
             AppDialog.ShowModal(this, "工作流保存失败", "请检查文件访问权限。", AppDialogKind.Error);
             return false;
@@ -881,17 +882,17 @@ public partial class MainWindow : Window
         var result = RunWithSettingsAutoSaveSuppressed(RefreshProfiles);
         if (result.Error is not null)
         {
-            SetFooter(result.Error, Color.FromRgb(255, 59, 48));
+            SetFooter(result.Error, RunStatePresentation.ToneErrorColor);
             return;
         }
 
         if (result.BetterGi + result.Maa + result.MaaEnd == 0)
         {
-            SetFooter("未找到配置", Color.FromRgb(255, 159, 10));
+            SetFooter("未找到配置", RunStatePresentation.ToneWarningColor);
             return;
         }
 
-        SetFooter("配置已重新扫描", Color.FromRgb(52, 199, 89));
+        SetFooter("配置已重新扫描", RunStatePresentation.ToneSuccessColor);
     }
 
     private async void BetterGiModeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -904,7 +905,7 @@ public partial class MainWindow : Window
         var refresh = RunWithSettingsAutoSaveSuppressed(RefreshBetterGiProfiles);
         if (refresh.Error is not null)
         {
-            SetFooter(refresh.Error, Color.FromRgb(255, 59, 48));
+            SetFooter(refresh.Error, RunStatePresentation.ToneErrorColor);
         }
         await SaveSettingsFromControlsAsync();
     }
@@ -1053,7 +1054,7 @@ public partial class MainWindow : Window
         });
         if (refresh.Error is not null)
         {
-            SetFooter(refresh.Error, Color.FromRgb(255, 59, 48));
+            SetFooter(refresh.Error, RunStatePresentation.ToneErrorColor);
         }
         await SaveSettingsFromControlsAsync();
     }
@@ -1079,6 +1080,15 @@ public partial class MainWindow : Window
             return true;
         });
 
+    private void WorkflowTaskItem_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is ListBoxItem item && !IsWorkflowEditingLocked)
+        {
+            item.IsSelected = true;
+            item.Focus();
+        }
+    }
+
     private void DragHandle_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (IsWorkflowEditingLocked || sender is not FrameworkElement { DataContext: WorkflowTaskRow row })
@@ -1090,9 +1100,9 @@ public partial class MainWindow : Window
         _dragStartPoint = e.GetPosition(WorkflowChannelsGrid);
     }
 
-    private void DragHandle_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e) => _draggedRow = null;
+    private void WorkflowChannelsGrid_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e) => _draggedRow = null;
 
-    private void DragHandle_PreviewMouseMove(object sender, MouseEventArgs e)
+    private void WorkflowChannelsGrid_PreviewMouseMove(object sender, MouseEventArgs e)
     {
         if (e.LeftButton != MouseButtonState.Pressed)
         {
@@ -1272,7 +1282,14 @@ public partial class MainWindow : Window
     {
         WorkflowChannel1ListBox.ItemsSource = _workflow.RowsForChannel(1);
         WorkflowChannel2ListBox.ItemsSource = _workflow.RowsForChannel(2);
-        var emptyText = _workflow.Rows.Count == 0 ? "在设置中选择使用的工具" : "拖动任务到这里";
+        UpdateEmptyChannelPrompts();
+    }
+
+    private void UpdateEmptyChannelPrompts()
+    {
+        var emptyText = _workflow.Rows.Count == 0
+            ? "在设置中选择使用的工具"
+            : IsWorkflowEditingLocked ? string.Empty : "拖动任务到这里";
         WorkflowChannel1EmptyText.Text = emptyText;
         WorkflowChannel2EmptyText.Text = emptyText;
     }
@@ -1371,7 +1388,8 @@ public partial class MainWindow : Window
 
         var currentRows = _workflow.RowsForChannel(row.Channel);
         var currentIndex = currentRows.IndexOf(row);
-        var moved = e.Key switch
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var moved = key switch
         {
             Key.Up => _workflow.MoveToChannel(row, row.Channel, currentIndex - 1),
             Key.Down => _workflow.MoveToChannel(row, row.Channel, currentIndex + 1),
@@ -1382,7 +1400,7 @@ public partial class MainWindow : Window
             _ => false
         };
 
-        if (e.Key is Key.Up or Key.Down or Key.Left or Key.Right)
+        if (key is Key.Up or Key.Down or Key.Left or Key.Right)
         {
             e.Handled = true;
             if (moved)
@@ -1616,7 +1634,7 @@ public partial class MainWindow : Window
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            SetFooter("历史读取失败，请稍后重试", Color.FromRgb(255, 59, 48));
+            SetFooter("历史读取失败，请稍后重试", RunStatePresentation.ToneErrorColor);
             return false;
         }
 
@@ -1652,7 +1670,7 @@ public partial class MainWindow : Window
 
     private Task ShowHistorySaveFailureAsync() => Dispatcher.HasShutdownStarted
         ? Task.CompletedTask
-        : Dispatcher.InvokeAsync(() => SetFooter("历史保存失败", Color.FromRgb(255, 59, 48))).Task;
+        : Dispatcher.InvokeAsync(() => SetFooter("历史保存失败", RunStatePresentation.ToneErrorColor)).Task;
 
     private void RestoreWindowForInteraction()
     {
@@ -1679,9 +1697,34 @@ public partial class MainWindow : Window
             QueueLogLine(update.ToolId, update.Message);
         _workflow.ApplyStatus(update);
         AddActivity(update);
+
+        if (update.State == RunState.Running)
+        {
+            if (!_runningTools.Contains(update.ToolId))
+            {
+                _runningTools.Add(update.ToolId);
+            }
+        }
+        else
+        {
+            _runningTools.Remove(update.ToolId);
+        }
+
         if (_runner.StopAfterCurrentRequested)
         {
-            SetFooter(WorkflowRunner.StopAfterCurrentMessage, Color.FromRgb(255, 159, 10));
+            SetFooter(WorkflowRunner.StopAfterCurrentMessage, RunStatePresentation.ToneWarningColor);
+        }
+        else if (update.State is RunState.Failed or RunState.TimedOut or RunState.CompletedWithErrors)
+        {
+            SetFooter(
+                $"{ToolName(update.ToolId)}：{RunStatePresentation.FooterMessage(update)}",
+                RunStatePresentation.StateAccentColor(update.State));
+        }
+        else if (_runningTools.Count > 0)
+        {
+            SetFooter(
+                $"运行中：{string.Join("、", _runningTools.Select(ToolDisplayName))}",
+                RunStatePresentation.ToneInfoColor);
         }
         else
         {
@@ -1829,22 +1872,34 @@ public partial class MainWindow : Window
         try
         {
             Clipboard.SetText(LiveLogTextBox.Text);
-            SetFooter("技术日志已复制", Color.FromRgb(52, 199, 89));
+            SetFooter("技术日志已复制", RunStatePresentation.ToneSuccessColor);
         }
         catch (ExternalException)
         {
-            SetFooter("暂时无法访问剪贴板，请稍后再试", Color.FromRgb(255, 59, 48));
+            SetFooter("暂时无法访问剪贴板，请稍后再试", RunStatePresentation.ToneErrorColor);
         }
     }
 
     private void AddActivity(ToolStatusUpdate update)
     {
+        var channel = update.Channel ?? _workflow.ChannelFor(update.ToolId);
+        var channelText = channel is { } ch ? $"通道 {ch}" : string.Empty;
+        var isHighlighted = update.State is RunState.Running
+            or RunState.Failed
+            or RunState.TimedOut
+            or RunState.CompletedWithErrors;
+
         _activityItems.Add(new ActivityItem(
             DateTime.Now.ToString("HH:mm:ss"),
-            ToolName(update.ToolId),
+            channelText,
+            ToolDisplayName(update.ToolId),
             RunStatePresentation.StateName(update),
             RunStatePresentation.ActivityMessage(update),
-            new SolidColorBrush(RunStatePresentation.StateAccentColor(update.State))));
+            new SolidColorBrush(RunStatePresentation.StateAccentColor(update.State)),
+            new SolidColorBrush(RunStatePresentation.StateBackgroundColor(update.State)),
+            new SolidColorBrush(RunStatePresentation.StateBorderColor(update.State)),
+            RunStatePresentation.StateTextBrush(update.State),
+            isHighlighted));
 
         while (_activityItems.Count > 100)
         {
@@ -1881,9 +1936,16 @@ public partial class MainWindow : Window
             ClearLaneDropHighlights();
         }
 
+        if (!_runner.IsBusy)
+        {
+            _runningTools.Clear();
+        }
+
         RunAllButton.IsEnabled = !locked;
+        WorkflowLockedBadge.Visibility = _runner.IsBusy ? Visibility.Visible : Visibility.Collapsed;
 
         _workflow.SetBusy(locked);
+        UpdateEmptyChannelPrompts();
         UpdateSettingsControlsEnabled();
     }
 
@@ -1903,16 +1965,41 @@ public partial class MainWindow : Window
 
     private static string ToolName(ToolId id) => ToolCatalog.Get(id).Name;
 
+    private static string ToolDisplayName(ToolId id) => ToolCatalog.Get(id).DisplayName;
+
     private sealed record ActivityItem(
         string Time,
+        string ChannelText,
         string ToolName,
         string State,
         string Message,
-        Brush Accent)
+        Brush Accent,
+        Brush StateBackground,
+        Brush StateBorder,
+        Brush StateForeground,
+        bool IsHighlighted)
     {
+        private static readonly Brush ActiveToolBrush = CreateBrush(24, 24, 27);
+        private static readonly Brush PastToolBrush = CreateBrush(82, 82, 91);
+
+        public Visibility ChannelVisibility => string.IsNullOrWhiteSpace(ChannelText)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+
         public Visibility MessageVisibility => string.IsNullOrWhiteSpace(Message)
             ? Visibility.Collapsed
             : Visibility.Visible;
+
+        public FontWeight ToolFontWeight => IsHighlighted ? FontWeights.SemiBold : FontWeights.Medium;
+
+        public Brush ToolForeground => IsHighlighted ? ActiveToolBrush : PastToolBrush;
+
+        private static SolidColorBrush CreateBrush(byte r, byte g, byte b)
+        {
+            var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+            brush.Freeze();
+            return brush;
+        }
     }
 
     private sealed record HistoryRow(
@@ -1923,6 +2010,8 @@ public partial class MainWindow : Window
         string Duration,
         string Message,
         Brush StateBackground,
+        Brush StateBorder,
+        Brush StateDot,
         Brush StateForeground)
     {
         public bool HasDetails => !string.Equals(Message, Record.Message, StringComparison.Ordinal);
@@ -1934,6 +2023,8 @@ public partial class MainWindow : Window
             RunStatePresentation.FormatDuration(record.Duration),
             RunStatePresentation.HistoryMessage(record),
             new SolidColorBrush(RunStatePresentation.StateBackgroundColor(record.State)),
+            new SolidColorBrush(RunStatePresentation.StateBorderColor(record.State)),
+            new SolidColorBrush(RunStatePresentation.StateAccentColor(record.State)),
             RunStatePresentation.StateTextBrush(record.State));
     }
 }

@@ -1,5 +1,4 @@
 using System.Windows;
-using System.Windows.Media;
 using GachaOps.Core.Models;
 using GachaOps.Core.Services;
 
@@ -29,8 +28,11 @@ public partial class MainWindow : IWorkflowRunHost
     {
         LastRunDetailsButton.IsEnabled = false;
         ResetLiveLog();
+        _runningTools.Clear();
         _activityItems.Clear();
         UpdateActivityEmptyState();
+        RoundStartedTimeText.Text = $"{DateTime.Now:HH:mm:ss} 开始";
+        RoundStartedTimeText.Visibility = Visibility.Visible;
         CopyLogButton.IsEnabled = false;
         UpdateStopAfterCurrentButton(busy: false);
     }
@@ -42,10 +44,10 @@ public partial class MainWindow : IWorkflowRunHost
     void IWorkflowRunHost.SetStatus(string message, WorkflowRunTone tone) =>
         SetFooter(message, tone switch
         {
-            WorkflowRunTone.Warning => Color.FromRgb(255, 159, 10),
-            WorkflowRunTone.Error => Color.FromRgb(255, 59, 48),
-            WorkflowRunTone.Success => Color.FromRgb(52, 199, 89),
-            _ => Color.FromRgb(0, 122, 255)
+            WorkflowRunTone.Warning => RunStatePresentation.ToneWarningColor,
+            WorkflowRunTone.Error => RunStatePresentation.ToneErrorColor,
+            WorkflowRunTone.Success => RunStatePresentation.ToneSuccessColor,
+            _ => RunStatePresentation.ToneInfoColor
         });
 
     void IWorkflowRunHost.SetScheduledStatus(string message) => ScheduleStatusText.Text = message;
