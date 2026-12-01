@@ -26,7 +26,25 @@ internal static class ScheduleSettingsTests
     [STAThread]
     public static void Main()
     {
-        var app = new App();
+        // Load the production resources without running App.OnStartup against user data.
+        var hooks = Dispatcher.CurrentDispatcher.Hooks;
+        var queuedStartup = new List<DispatcherOperation>();
+        DispatcherHookEventHandler captureStartup = (_, e) =>
+        {
+            if (e.Operation.Priority == DispatcherPriority.Send)
+                queuedStartup.Add(e.Operation);
+        };
+        hooks.OperationPosted += captureStartup;
+        App app;
+        try
+        {
+            app = new App();
+        }
+        finally
+        {
+            hooks.OperationPosted -= captureStartup;
+        }
+        Check(queuedStartup.Single().Abort(), "应用启动必须在进入测试消息循环前取消");
         app.InitializeComponent();
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
         var task = RunAsync();
