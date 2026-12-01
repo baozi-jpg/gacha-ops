@@ -86,19 +86,27 @@ public partial class AppDialog : Window
         switch (kind)
         {
             case AppDialogKind.Success:
-                IconBadge.Background = (Brush)FindResource("PrimaryBrush");
+                IconBadge.Background = new SolidColorBrush(RunStatePresentation.StateBackgroundColor(RunState.Succeeded));
+                IconBadge.BorderBrush = new SolidColorBrush(RunStatePresentation.StateBorderColor(RunState.Succeeded));
+                IconGlyph.Foreground = RunStatePresentation.StateTextBrush(RunState.Succeeded);
                 IconGlyph.Text = "✓";
                 break;
             case AppDialogKind.Information:
-                IconBadge.Background = (Brush)FindResource("PrimaryBrush");
+                IconBadge.Background = new SolidColorBrush(RunStatePresentation.StateBackgroundColor(RunState.Running));
+                IconBadge.BorderBrush = new SolidColorBrush(RunStatePresentation.StateBorderColor(RunState.Running));
+                IconGlyph.Foreground = RunStatePresentation.StateTextBrush(RunState.Running);
                 IconGlyph.Text = "i";
                 break;
             case AppDialogKind.Warning:
-                IconBadge.Background = new SolidColorBrush(Color.FromRgb(255, 159, 10));
+                IconBadge.Background = new SolidColorBrush(RunStatePresentation.StateBackgroundColor(RunState.Queued));
+                IconBadge.BorderBrush = new SolidColorBrush(RunStatePresentation.StateBorderColor(RunState.Queued));
+                IconGlyph.Foreground = RunStatePresentation.StateTextBrush(RunState.Queued);
                 IconGlyph.Text = "!";
                 break;
             case AppDialogKind.Error:
-                IconBadge.Background = (Brush)FindResource("DangerBrush");
+                IconBadge.Background = new SolidColorBrush(RunStatePresentation.StateBackgroundColor(RunState.Failed));
+                IconBadge.BorderBrush = new SolidColorBrush(RunStatePresentation.StateBorderColor(RunState.Failed));
+                IconGlyph.Foreground = RunStatePresentation.StateTextBrush(RunState.Failed);
                 IconGlyph.Text = "×";
                 break;
         }

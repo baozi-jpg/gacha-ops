@@ -43,6 +43,7 @@ internal sealed class WorkflowTaskCoordinator
         }
 
         UpdatePresentation(settings);
+        UpdateSerialConnectors();
     }
 
     public IReadOnlyList<WorkflowTaskSetting> CreateSnapshot() =>
@@ -86,6 +87,7 @@ internal sealed class WorkflowTaskCoordinator
                     Rows.Move(currentGlobalIndex, targetGlobalIndex);
                 }
             }
+            UpdateSerialConnectors();
         }
         finally
         {
@@ -136,6 +138,27 @@ internal sealed class WorkflowTaskCoordinator
         }
     }
 
+    public int? ChannelFor(ToolId toolId) =>
+        Rows.FirstOrDefault(item => item.ToolId == toolId)?.Channel;
+
+    private void UpdateSerialConnectors()
+    {
+        for (var channel = 1; channel <= 2; channel++)
+        {
+            var index = 0;
+            foreach (var row in Rows)
+            {
+                if (row.Channel != channel)
+                {
+                    continue;
+                }
+
+                row.ShowSerialConnector = index > 0;
+                index++;
+            }
+        }
+    }
+
     private void Row_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (!_isUpdatingLayout
@@ -153,13 +176,20 @@ internal sealed class WorkflowTaskRow : INotifyPropertyChanged
     private string _profile = string.Empty;
     private ImageSource? _icon;
     private string _status = "空闲";
-    private string _message = "尚未运行";
-    private string _duration = "耗时：--";
+    private string _message = string.Empty;
+    private string _duration = string.Empty;
     private Brush _statusBackground = new SolidColorBrush(
         RunStatePresentation.StateBackgroundColor(RunState.Idle));
+    private Brush _statusBorder = new SolidColorBrush(
+        RunStatePresentation.StateBorderColor(RunState.Idle));
+    private Brush _statusDotBrush = new SolidColorBrush(
+        RunStatePresentation.StateAccentColor(RunState.Idle));
     private Brush _statusForeground = RunStatePresentation.StateTextBrush(RunState.Idle);
     private DateTimeOffset? _startedAt;
     private bool _isWorkflowEditable = true;
+    private bool _isRunning;
+    private bool _isQueued;
+    private bool _showSerialConnector;
 
     public WorkflowTaskRow(
         ToolId toolId,
@@ -228,19 +258,51 @@ internal sealed class WorkflowTaskRow : INotifyPropertyChanged
     public string Message
     {
         get => _message;
-        private set => SetField(ref _message, value);
+        private set
+        {
+            if (SetField(ref _message, value))
+            {
+                OnPropertyChanged(nameof(MessageVisibility));
+            }
+        }
     }
+
+    public Visibility MessageVisibility => string.IsNullOrWhiteSpace(_message)
+        ? Visibility.Collapsed
+        : Visibility.Visible;
 
     public string Duration
     {
         get => _duration;
-        private set => SetField(ref _duration, value);
+        private set
+        {
+            if (SetField(ref _duration, value))
+            {
+                OnPropertyChanged(nameof(DurationVisibility));
+            }
+        }
     }
+
+    public Visibility DurationVisibility => string.IsNullOrWhiteSpace(_duration)
+        ? Visibility.Collapsed
+        : Visibility.Visible;
 
     public Brush StatusBackground
     {
         get => _statusBackground;
         private set => SetField(ref _statusBackground, value);
+    }
+
+    public Brush StatusBorder
+    {
+        get => _statusBorder;
+        private set => SetField(ref _statusBorder, value);
+    }
+
+    public Brush StatusDotBrush
+    {
+        get => _statusDotBrush;
+        private set => SetField(ref _statusDotBrush, value);
     }
 
     public Brush StatusForeground
@@ -255,22 +317,54 @@ internal sealed class WorkflowTaskRow : INotifyPropertyChanged
         set => SetField(ref _isWorkflowEditable, value);
     }
 
+    public bool IsRunning
+    {
+        get => _isRunning;
+        private set => SetField(ref _isRunning, value);
+    }
+
+    public bool IsQueued
+    {
+        get => _isQueued;
+        private set => SetField(ref _isQueued, value);
+    }
+
+    public bool ShowSerialConnector
+    {
+        get => _showSerialConnector;
+        set
+        {
+            if (SetField(ref _showSerialConnector, value))
+            {
+                OnPropertyChanged(nameof(SerialConnectorVisibility));
+            }
+        }
+    }
+
+    public Visibility SerialConnectorVisibility => _showSerialConnector
+        ? Visibility.Visible
+        : Visibility.Collapsed;
+
     public void ApplyStatus(ToolStatusUpdate update)
     {
         var isAlreadyRunning = RunStatePresentation.IsAlreadyRunning(update);
         Status = RunStatePresentation.StateName(update);
         Message = RunStatePresentation.TaskCardMessage(update);
         StatusBackground = new SolidColorBrush(RunStatePresentation.StateBackgroundColor(update.State));
+        StatusBorder = new SolidColorBrush(RunStatePresentation.StateBorderColor(update.State));
+        StatusDotBrush = new SolidColorBrush(RunStatePresentation.StateAccentColor(update.State));
         StatusForeground = RunStatePresentation.StateTextBrush(update.State);
+        IsRunning = update.State == RunState.Running;
+        IsQueued = update.State == RunState.Queued;
 
         if (update.StartedAt is { } startedAt && update.State is RunState.Starting or RunState.Running)
         {
             _startedAt = startedAt;
-            Duration = $"耗时：{RunStatePresentation.FormatDuration(DateTimeOffset.Now - startedAt)}";
+            Duration = RunStatePresentation.FormatDuration(DateTimeOffset.Now - startedAt);
         }
-        else if (update.State == RunState.Queued)
+        else if (update.State is RunState.Queued or RunState.Idle)
         {
-            Duration = "耗时：--";
+            Duration = string.Empty;
             _startedAt = null;
         }
 
@@ -281,29 +375,29 @@ internal sealed class WorkflowTaskRow : INotifyPropertyChanged
         }
         else if (RunStatePresentation.IsTerminal(update.State) && _startedAt is { } start)
         {
-            Duration = $"耗时：{RunStatePresentation.FormatDuration(DateTimeOffset.Now - start)}";
+            Duration = RunStatePresentation.FormatDuration(DateTimeOffset.Now - start);
             _startedAt = null;
         }
-
     }
 
     public void UpdateDuration(DateTimeOffset now)
     {
         if (_startedAt is { } startedAt)
         {
-            Duration = $"耗时：{RunStatePresentation.FormatDuration(now - startedAt)}";
+            Duration = RunStatePresentation.FormatDuration(now - startedAt);
         }
     }
 
-    private void SetField<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
+    private bool SetField<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
     {
         if (EqualityComparer<T>.Default.Equals(field, value))
         {
-            return;
+            return false;
         }
 
         field = value;
         OnPropertyChanged(propertyName);
+        return true;
     }
 
     private void OnPropertyChanged([CallerMemberName] string? propertyName = null) =>
