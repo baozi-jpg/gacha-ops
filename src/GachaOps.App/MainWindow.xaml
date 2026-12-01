@@ -1,8 +1,7 @@
 <Window x:Class="GachaOps.App.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="GachaOps" Height="820" Width="1220"
-        Icon="Assets/GachaOps.ico"
+        Height="820" Width="1220" AutomationProperties.Name="GachaOps"
         MinHeight="700" MinWidth="1000" Background="{StaticResource PageBackground}"
         WindowStartupLocation="CenterScreen" UseLayoutRounding="True"
         SnapsToDevicePixels="True">
@@ -1180,16 +1179,11 @@
         <!-- 顶栏左侧：品牌标志 + 字标 + 分割线（叠加在 58px 顶栏左侧，不阻挡中间分段导航） -->
         <StackPanel Grid.Row="0" Orientation="Horizontal" VerticalAlignment="Center"
                     HorizontalAlignment="Left" Margin="24,0,0,0" IsHitTestVisible="False">
-            <Border Width="28" Height="28" CornerRadius="7" Background="{StaticResource PrimaryBrush}">
-                <Canvas Width="20" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <Ellipse Canvas.Left="4" Canvas.Top="4" Width="12" Height="12"
-                             Stroke="White" StrokeThickness="1.6" Opacity="0.92" />
-                    <Ellipse Canvas.Left="7.9" Canvas.Top="1.9" Width="4.2" Height="4.2" Fill="White" />
-                    <Ellipse Canvas.Left="13.1" Canvas.Top="10.9" Width="4.2" Height="4.2" Fill="White" />
-                    <Ellipse Canvas.Left="2.7" Canvas.Top="10.9" Width="4.2" Height="4.2" Fill="White" />
-                    <Ellipse Canvas.Left="8.5" Canvas.Top="8.5" Width="3" Height="3" Fill="#B8D4F2" />
-                </Canvas>
-            </Border>
+            <Image Width="28" Height="28" VerticalAlignment="Center">
+                <Image.Source>
+                    <BitmapImage UriSource="Assets/GachaOps.png" DecodePixelWidth="96" />
+                </Image.Source>
+            </Image>
             <TextBlock Text="GachaOps" Margin="10,0,0,0" FontSize="16.5" FontWeight="Bold"
                        Foreground="{StaticResource PrimaryTextBrush}" VerticalAlignment="Center" />
             <Border Width="1" Height="20" Margin="18,0,0,0" Background="{StaticResource BorderBrush}"
