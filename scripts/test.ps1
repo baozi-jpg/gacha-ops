@@ -19,6 +19,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Closing history tests failed with exit code $LASTEXITCODE." }
     & $dotnetExe run --file '.\scripts\test-schedule-settings.cs'
     if ($LASTEXITCODE -ne 0) { throw "Schedule settings tests failed with exit code $LASTEXITCODE." }
+    & $dotnetExe run --file '.\scripts\test-page-scroll.cs'
+    if ($LASTEXITCODE -ne 0) { throw "Page scroll tests failed with exit code $LASTEXITCODE." }
     & (Join-Path $PSScriptRoot 'test-scheduled-start.ps1')
 }
 finally {

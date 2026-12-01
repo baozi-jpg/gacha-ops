@@ -126,6 +126,7 @@
                     SelectionChanged="MainTabControl_SelectionChanged">
             <TabItem Header="总览">
                 <ScrollViewer Style="{StaticResource OverlayScrollViewerStyle}"
+                              PreviewMouseWheel="Page_PreviewMouseWheel"
                               VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <Grid Margin="0,0,2,0">
                         <Grid.RowDefinitions>
@@ -635,7 +636,7 @@
 
             <!-- 历史页（沿用 v4 视觉语言与现有信息结构） -->
             <TabItem Header="历史">
-                <Grid>
+                <Grid PreviewMouseWheel="Page_PreviewMouseWheel">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
@@ -738,6 +739,7 @@
             <!-- 设置页（沿用 v4 视觉语言与全部现有设置入口） -->
             <TabItem Header="设置">
                 <ScrollViewer Style="{StaticResource OverlayScrollViewerStyle}"
+                              PreviewMouseWheel="Page_PreviewMouseWheel"
                               VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <StackPanel x:Name="SettingsControlsPanel" Margin="0,0,2,12" Focusable="True">
                         <Expander Header="工具配置" Style="{StaticResource SettingsExpanderStyle}" IsExpanded="True">
