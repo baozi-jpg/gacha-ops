@@ -211,6 +211,57 @@ public partial class MainWindow : Window
         Dispatcher.BeginInvoke(() => UpdateTabIndicator(animate: true), DispatcherPriority.Loaded);
     }
 
+    private void Page_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (e.Delta == 0) return;
+
+        ScrollViewer? target = null;
+        var bypassInnerScroll = false;
+        var overClosedComboBox = false;
+        var element = e.OriginalSource as DependencyObject;
+        for (; element is not null; element = GetMouseWheelParent(element))
+        {
+            if (element is ComboBox comboBox)
+            {
+                if (comboBox.IsDropDownOpen) return;
+                target = null;
+                bypassInnerScroll = true;
+                overClosedComboBox = true;
+            }
+
+            if (target is null && element is ScrollViewer viewer)
+            {
+                var canScroll = e.Delta > 0 ? viewer.VerticalOffset > 0 : viewer.VerticalOffset < viewer.ScrollableHeight;
+                if (canScroll) target = viewer;
+                else bypassInnerScroll = true;
+            }
+
+            if (ReferenceEquals(element, sender)) break;
+        }
+
+        // A drop-down's popup can route preview events here through a separate visual tree.
+        if (element is null || !bypassInnerScroll) return;
+        if (target is null)
+        {
+            e.Handled = overClosedComboBox;
+            return;
+        }
+
+        // A nested ScrollViewer can handle the wheel even when it cannot move.
+        e.Handled = true;
+        target.RaiseEvent(new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta)
+        {
+            RoutedEvent = Mouse.MouseWheelEvent
+        });
+    }
+
+    private static DependencyObject? GetMouseWheelParent(DependencyObject element) => element switch
+    {
+        Visual visual => VisualTreeHelper.GetParent(visual),
+        FrameworkContentElement content => content.Parent,
+        _ => null
+    };
+
     private void UpdateTabIndicator(bool animate)
     {
         MainTabControl.ApplyTemplate();

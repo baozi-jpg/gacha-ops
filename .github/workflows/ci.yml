@@ -38,6 +38,9 @@ jobs:
       - name: Check schedule settings persistence
         run: dotnet run --file scripts/test-schedule-settings.cs --configuration Release
 
+      - name: Check page wheel scrolling
+        run: dotnet run --file scripts/test-page-scroll.cs --configuration Release
+
       - name: Run workflow runner integration tests
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./scripts/test-scheduled-start.ps1
 
