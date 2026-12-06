@@ -22,6 +22,15 @@ internal static class ScheduledLaunchTests
         await store.SaveAsync(old);
         var loaded = (await store.LoadAsync()).Settings;
         Check(loaded.DailySchedules.SequenceEqual(new[] { new DailySchedule("08:17"), new DailySchedule("10:31", false) }), "时刻归一化/停用往返失败");
+        await File.WriteAllTextAsync(store.SettingsPath, "{invalid");
+        try
+        {
+            await store.LoadAsync(recoverCorrupt: false);
+            throw new InvalidOperationException("后台读取损坏配置必须失败");
+        }
+        catch (JsonException) { }
+        Check(File.Exists(store.SettingsPath) && (await store.LoadAsync()).RecoveredFromCorruptSettings,
+            "后台读取保留损坏文件，主窗口仍能恢复并提示");
         Check(ScheduledLaunch.TimeChoices.Count == 96 && ScheduledLaunch.TimeChoices[1] == "00:15", "15 分钟仅用于下拉选择");
         foreach (var invalid in new[] { "8", "08:60", "-1:00", "08:17:00", "garbage" })
             Check(!ScheduledLaunch.TryTime(invalid, out _), "无效时间被接受");
@@ -111,6 +120,15 @@ internal static class ScheduledLaunchTests
         var upcomingRun = new ScheduledRequest("08:20", false, now.AddMinutes(3));
         Check(ScheduledLaunch.Validate(settings, upcomingRun, upcomingRun.ReceivedAt, TimeZoneInfo.Utc, out _) is null,
             "错过提醒不影响到点运行");
+        var zone = TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time");
+        foreach (var (utc, target) in new[] {
+            (new DateTimeOffset(2026, 3, 8, 6, 58, 0, TimeSpan.Zero), "02:03"),
+            (new DateTimeOffset(2026, 11, 1, 4, 58, 0, TimeSpan.Zero), "01:03") })
+        {
+            settings.DailySchedules = [new(target)];
+            Check(ScheduledLaunch.Validate(settings, new(target, true, utc), utc, zone, out _) == "时钟切换期间跳过定时",
+                "提醒时刻有效，但对应运行时刻缺失或重复时，应跳过提醒");
+        }
         return Task.CompletedTask;
     }
 
@@ -347,6 +365,22 @@ internal static class ScheduledLaunchTests
         Check(await ScheduledInstancePipe.ForwardAsync(name, request, cancel.Token), "监听器继续接收，由认领策略去重");
         Check(received.Count == 2 && received.All(item => item == request), "转交内容不丢失");
         Check(admitted == 1, "重复转交只能准入一次");
+
+        using (var abandoned = new System.IO.Pipes.NamedPipeClientStream(".", name,
+            System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous))
+        {
+            await abandoned.ConnectAsync(cancel.Token);
+        }
+        Check(await ScheduledInstancePipe.ForwardAsync(name, request, cancel.Token), "对端提前断开后仍可接收下一请求");
+        using (var delayedReader = new System.IO.Pipes.NamedPipeClientStream(".", name,
+            System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous))
+        {
+            await delayedReader.ConnectAsync(cancel.Token);
+            await delayedReader.WriteAsync(System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(request) + "\n"), cancel.Token);
+            await Task.Delay(150, cancel.Token);
+            var ack = new byte[1];
+            Check(await delayedReader.ReadAsync(ack, cancel.Token) == 1 && ack[0] == 1, "客户端延迟读取时 ACK 仍应有效");
+        }
         cancel.Cancel();
         await listener;
         using var disconnected = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
@@ -372,6 +406,14 @@ internal static class ScheduledLaunchTests
             Check(registered.Count == (!settings.ScheduledLaunchEnabled ? 0 : flags == 7 ? 4 : 2), "提醒总开关与子开关组合");
             Check(registered.All(name => name.StartsWith(prefix) && !name.Contains("1017")), "单项停用不注册");
         }
+        var oldTask = existing[prefix + "0800-Run"].Root!;
+        var enabledElement = oldTask.Element(oldTask.Name.Namespace + "Settings")!.Element(oldTask.Name.Namespace + "Enabled")!;
+        enabledElement.Value = " False ";
+        disabled.Clear();
+        ScheduledTaskRegistration.Reconcile(new AppSettings(), executable, "test", existing, disabled.Add, (_, _) => { });
+        Check(disabled.Count == 0, "已停用的旧任务无需重复停用，忽略 Enabled 的空白和大小写");
+        enabledElement.Value = "true";
+
         existing[prefix + "0817-Run"] = new XDocument(new XElement("Task"));
         disabled.Clear();
         registered.Clear();

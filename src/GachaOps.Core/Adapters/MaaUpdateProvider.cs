@@ -15,8 +15,9 @@ public sealed class MaaUpdateProvider : ToolUpdateProviderBase
 
     public MaaUpdateProvider(
         IGitHubReleaseClient? releaseClient = null,
-        TimeSpan? updateTimeout = null)
-        : this(releaseClient, updateTimeout, new MaaResourceUpdateModule())
+        TimeSpan? updateTimeout = null,
+        string? appDataRoot = null)
+        : this(releaseClient, updateTimeout, new MaaResourceUpdateModule(appDataRoot: appDataRoot))
     {
     }
 
@@ -46,8 +47,17 @@ public sealed class MaaUpdateProvider : ToolUpdateProviderBase
     protected override string ReadVersion(AppSettings settings)
     {
         var info = FileVersionInfo.GetVersionInfo(settings.MaaPath);
-        return info.ProductVersion ?? info.FileVersion
-            ?? throw new InvalidOperationException("无法读取 MAA 版本。");
+        if (!string.IsNullOrWhiteSpace(info.ProductVersion))
+        {
+            return info.ProductVersion;
+        }
+
+        if (!string.IsNullOrWhiteSpace(info.FileVersion))
+        {
+            return info.FileVersion;
+        }
+
+        throw new InvalidDataException("无法读取 MAA 版本。");
     }
 
     protected override IReadOnlyList<string> GetFingerprintPaths(AppSettings settings)
@@ -147,8 +157,35 @@ public sealed class MaaUpdateProvider : ToolUpdateProviderBase
                 // The program update has safely finished; do not start a new resource update.
                 return programResult with { UpdatedItems = updatedItems };
             }
-            resourcePlan = await _resourceModule.CheckAsync(settings.MaaPath, cancellationToken)
+
+            var updatedProgramFingerprint = programResult.Fingerprint
+                ?? await CaptureProgramFingerprintAsync(settings, CancellationToken.None).ConfigureAwait(false);
+            await context.AdvancePendingStateAsync(
+                    updatedProgramFingerprint,
+                    plan.ResourcePlan.TargetVersion,
+                    CreateRecoveryData(ResourceRecoveryData, settings.MaaPath),
+                    CancellationToken.None)
                 .ConfigureAwait(false);
+
+            try
+            {
+                resourcePlan = await _resourceModule.CheckAsync(settings.MaaPath, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return ToolUpdateExecutionResult.CancelledResult(
+                    "MAA 官方资源检查已取消。") with { UpdatedItems = updatedItems };
+            }
+            catch (Exception exception) when (exception is HttpRequestException or IOException
+                                               or UnauthorizedAccessException or InvalidDataException
+                                               or JsonException or InvalidOperationException
+                                               or FormatException)
+            {
+                return ToolUpdateExecutionResult.Failure(
+                    $"MAA 官方资源检查失败：{exception.Message}") with { UpdatedItems = updatedItems };
+            }
+
         }
         else
         {
@@ -163,7 +200,8 @@ public sealed class MaaUpdateProvider : ToolUpdateProviderBase
             if (!resourceWriteValidation.IsValid)
             {
                 return ToolUpdateExecutionResult.Failure(
-                    $"MAA 资源写入前预检失败：{string.Join("；", resourceWriteValidation.Issues)}");
+                    $"MAA 资源写入前预检失败：{string.Join("；", resourceWriteValidation.Issues)}")
+                    with { UpdatedItems = updatedItems };
             }
 
             var resourceResult = await _resourceModule.UpdateAsync(
@@ -172,14 +210,15 @@ public sealed class MaaUpdateProvider : ToolUpdateProviderBase
                 cancellationToken).ConfigureAwait(false);
             if (resourceResult.Cancelled)
             {
-                return ToolUpdateExecutionResult.CancelledResult(resourceResult.Message);
+                return ToolUpdateExecutionResult.CancelledResult(resourceResult.Message, resourceResult.RecoveryRequired)
+                    with { UpdatedItems = updatedItems };
             }
 
             if (!resourceResult.Succeeded)
             {
                 return ToolUpdateExecutionResult.Failure(
                     resourceResult.Message,
-                    resourceResult.RecoveryRequired);
+                    resourceResult.RecoveryRequired) with { UpdatedItems = updatedItems };
             }
 
             messages.Add(resourceResult.Message);
@@ -276,7 +315,13 @@ public sealed class MaaUpdateProvider : ToolUpdateProviderBase
 
     protected override void ValidateAdditional(AppSettings settings, ICollection<string> issues)
     {
-        var root = Path.GetDirectoryName(settings.MaaPath) ?? string.Empty;
+        var root = Path.GetDirectoryName(settings.MaaPath);
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            issues.Add("无法确定 MAA 安装目录，请重新选择程序文件。");
+            return;
+        }
+
         var configPath = Path.Combine(root, "config", "gui.new.json");
         if (!File.Exists(configPath))
         {
@@ -286,8 +331,11 @@ public sealed class MaaUpdateProvider : ToolUpdateProviderBase
 
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(configPath));
-            if (!document.RootElement.TryGetProperty("Update", out var update))
+            using var stream = new FileStream(configPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var document = JsonDocument.Parse(stream);
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("Update", out var update)
+                || update.ValueKind != JsonValueKind.Object)
             {
                 issues.Add("MAA 配置缺少 Update 设置。");
                 return;
@@ -313,6 +361,10 @@ public sealed class MaaUpdateProvider : ToolUpdateProviderBase
         catch (IOException exception)
         {
             issues.Add($"MAA 更新设置读取失败：{exception.Message}");
+        }
+        catch (UnauthorizedAccessException exception)
+        {
+            issues.Add($"MAA 更新设置无法访问：{exception.Message}");
         }
 
         var resourceValidation = _resourceModule.Validate(settings.MaaPath);

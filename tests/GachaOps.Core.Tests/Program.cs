@@ -335,7 +335,23 @@ var tests = new (string Name, Func<Task> Run)[]
     ("工具已运行会拒绝重复启动", RunningProcessIsRejectedAsync),
     ("MAA 结束行为由用户决定", MaaPostActionsAreUserConfigurableAsync),
     ("设置与历史能够恢复", SettingsAndHistoryRoundTripAsync),
-    ("集中工具目录可创建全部适配器", ToolCatalogCreatesAllAdaptersAsync)
+    ("集中工具目录可创建全部适配器", ToolCatalogCreatesAllAdaptersAsync),
+    ("日志先复制后截断轮换窗口不重读旧日志", CoreReviewRegressionTests.LogMonitorCopyBeforeTruncateDoesNotRereadOldLogAsync),
+    ("空扫后截断活动日志保留轮换备份的尾行与 UTF-8 状态", CoreReviewRegressionTests.LogMonitorKeepsBackupTailAfterIdleScanAsync),
+    ("捕获检查点时临时锁定的已存在文件解锁后不从零重读旧日志", CoreReviewRegressionTests.LogMonitorLockedFileAtCaptureDoesNotRereadOldEvidenceAsync),
+    ("完成证据命中但进程非零退出优先判失败", CoreReviewRegressionTests.LogMonitorCompleteOnEvidenceRejectsNonZeroExitAsync),
+    ("通道启动前取消为已排队任务写入跳过记录", CoreReviewRegressionTests.QueueCancellationBeforeChannelsRecordsSkippedAsync),
+    ("停止后续锁外发布跳过记录在队列返回前收敛", CoreReviewRegressionTests.QueueStopAfterCurrentDrainsSkippedPublishBeforeReturnAsync),
+    ("历史落盘成功不受 UI 回调取消或异常污染", CoreReviewRegressionTests.WorkflowRunHistoryIsolatesCallbackErrorsAsync),
+    ("工作流历史按记录顺序落盘及回调", CoreReviewRegressionTests.WorkflowRunHistoryPersistsInRecordOrderAsync),
+    ("工作流准备取消定时落盘失败及停止提醒回归", CoreReviewRegressionTests.WorkflowRunnerCancellationAndScheduledFailureRecoveryAsync),
+    ("BetterGI 配置组纯分隔符重复项与 TaskRunner 边界", CoreReviewRegressionTests.BetterGiScriptGroupsAndTaskRunnerEdgeCasesAsync),
+    ("MaaEnd 嵌套数组 details JSON 解析与类型保护", CoreReviewRegressionTests.MaaEndNestedDetailsJsonParsingAsync),
+    ("MAA 程序升级后资源检查、写入失败或取消保留已更新项目", CoreReviewRegressionTests.MaaProgramThenResourceCheckFailurePreservesNewProgramAsync),
+    ("关闭自动更新不附带旧会话更新警告", CoreReviewRegressionTests.DisabledToolUpdateOmitsStaleSessionWarningsAsync),
+    ("MAA 资源流式上限 404 不重试及回滚临时文件与空目录清理", CoreReviewRegressionTests.MaaResourceStreamLimitAndRollbackCleanupAsync),
+    ("工具更新状态使用独立临时文件且取消保留旧状态", CoreReviewRegressionTests.ToolUpdateStateStoreUsesIndependentTemporaryFileAsync),
+    ("更新器外部 JSON 类型容错与路径及版本恢复保护", CoreReviewRegressionTests.UpdaterJsonAndDiscoverySafetyAsync)
 };
 
 if (args.Contains("--qq-notifications-only", StringComparer.Ordinal))
@@ -2199,17 +2215,26 @@ static async Task UpdateStateSaveFailureRetainsEvidenceAsync()
 {
     using var area = TestArea.Create();
     var store = new ToolUpdateStateStore(area.Root);
+    FileStream? lockedState = null;
     var updating = new FakeToolUpdateProvider(ToolId.BetterGi, updateAvailable: true)
     {
         UpdateHandler = (_, _) =>
         {
-            Directory.CreateDirectory(store.StatePath + ".tmp");
+            lockedState = new FileStream(store.StatePath, FileMode.Open, FileAccess.Read, FileShare.Read);
             return Task.FromResult(FakeToolUpdateProvider.Success(ToolId.BetterGi, "2.0.0"));
         }
     };
-    var result = await new ToolUpdateCoordinator([updating, new FakeToolUpdateProvider(ToolId.Maa)], store)
-        .PrepareAsync([new PreflightAdapter(ToolId.BetterGi), new PreflightAdapter(ToolId.Maa)],
-            Workflow((ToolId.BetterGi, 1), (ToolId.Maa, 2)), new AppSettings { UpdateToolsBeforeLaunch = true });
+    ToolPreparationResult result;
+    try
+    {
+        result = await new ToolUpdateCoordinator([updating, new FakeToolUpdateProvider(ToolId.Maa)], store)
+            .PrepareAsync([new PreflightAdapter(ToolId.BetterGi), new PreflightAdapter(ToolId.Maa)],
+                Workflow((ToolId.BetterGi, 1), (ToolId.Maa, 2)), new AppSettings { UpdateToolsBeforeLaunch = true });
+    }
+    finally
+    {
+        lockedState?.Dispose();
+    }
     Assert.Equal(0, result.RunnableTasks.Count, "更新状态保存失败阻止整轮");
     Assert.True(result.Issues[0].Message.Contains("更新结果无法保存"), "记录全局存储失败原因");
     Assert.True((await store.LoadAsync()).PendingUpdates.ContainsKey(ToolId.BetterGi), "磁盘恢复点仍在");
@@ -3751,6 +3776,10 @@ static async Task MaaResourceSecondUpdateOnlyTouchesChangedFilesAsync()
         fixture.Handler.BranchCommit = TestCommit('b');
         var newerPlan = await fixture.Module.CheckAsync(fixture.MaaPath, CancellationToken.None);
         countSecondUpdate = true;
+        var statePath = Directory.EnumerateFiles(fixture.AppDataRoot, "installation-state.json",
+            SearchOption.AllDirectories).Single(path => Path.GetFileName(Path.GetDirectoryName(path)) == "state");
+        using var previousTemp = File.Open(Path.Combine(Path.GetDirectoryName(statePath)!, "transaction.json.tmp"),
+            FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
 
         var result = await fixture.Module.UpdateAsync(
             fixture.MaaPath,
@@ -5533,11 +5562,9 @@ static Task CrashLogWriteFailsSafelyForUnwritablePathAsync()
 static async Task ConcurrentCrashLogWritesRemainValidAsync()
 {
     using var area = TestArea.Create();
-    var store = new CrashLogStore(area.Root, new FixedTimeProvider(DateTimeOffset.UtcNow));
     const int recordCount = 40;
-
     var results = await Task.WhenAll(Enumerable.Range(0, recordCount).Select(index => Task.Run(
-        () => store.TryWrite("Dispatcher", CaptureCrashLogException($"并发崩溃 {index}")))));
+        () => new CrashLogStore(area.Root).TryWrite("Dispatcher", CaptureCrashLogException($"并发崩溃 {index}")))));
 
     Assert.True(results.All(result => result), "并发崩溃记录写入均应成功");
     var records = ReadCrashLogLines(Path.Combine(area.Root, "crashes", "crash.jsonl"));
@@ -10457,7 +10484,7 @@ file sealed class MaaResourceTestHttpHandler : HttpMessageHandler
     }
 }
 
-file sealed class TestArea : IDisposable
+internal sealed class TestArea : IDisposable
 {
     private TestArea(string root)
     {

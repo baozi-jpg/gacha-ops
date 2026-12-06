@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -98,7 +99,7 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
         }
 
         var current = await CaptureFingerprintAsync(settings, cancellationToken).ConfigureAwait(false);
-        if (!TryParseComparableVersion(current.Version, out _))
+        if (!TryParseComparableVersion(current.Version, out var currentVersion))
         {
             throw new ToolVersionFormatException($"{DisplayName} 当前版本格式无法识别：{current.Version}");
         }
@@ -119,13 +120,13 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
             throw new InvalidOperationException($"{DisplayName} 官方版本检查失败：{exception.Message}", exception);
         }
 
-        if (!TryParseComparableVersion(latest, out _))
+        if (!TryParseComparableVersion(latest, out var latestVersion))
         {
             throw new ToolVersionFormatException($"{DisplayName} 官方版本格式无法识别：{latest}");
         }
 
-        var targetVersion = NormalizeVersion(latest);
-        var updateAvailable = IsNewerVersion(targetVersion, current.Version);
+        var targetVersion = latestVersion.Normalized;
+        var updateAvailable = CompareVersions(latestVersion, currentVersion) > 0;
         return new ToolUpdateCheckResult(
             Id,
             current,
@@ -146,6 +147,9 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
         cancellationToken.ThrowIfCancellationRequested();
         var shutdownToken = context.ShutdownCancellationToken;
         shutdownToken.ThrowIfCancellationRequested();
+        if (!TryParseComparableVersion(check.TargetVersion, out var targetVersion))
+            return ToolUpdateExecutionResult.Failure($"{DisplayName} 更新目标版本格式无法识别：{check.TargetVersion}");
+
         Process? process = null;
         try
         {
@@ -185,7 +189,7 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
 
             var fingerprint = await WaitForTargetFingerprintAsync(
                 settings,
-                check.TargetVersion,
+                targetVersion,
                 startedAt,
                 process,
                 shutdownToken).ConfigureAwait(false);
@@ -242,6 +246,12 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
             return installationFailure;
         }
 
+        if (!TryParseComparableVersion(pending.TargetVersion, out var targetVersion))
+        {
+            return ToolUpdateRecoveryResult.Failed(
+                $"{DisplayName} 上次更新目标版本格式无法识别：{pending.TargetVersion}");
+        }
+
         Process? pendingProcess = null;
         if (pending.ProcessId is { } processId
             && TryGetMatchingProcess(processId, pending.ProcessPath, out var matchedProcess))
@@ -271,8 +281,19 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
                 $"{DisplayName} 上次更新后的文件无法检查：{exception.Message}");
         }
 
-        var currentIsTarget = current is not null
-            && IsVersionAtLeast(current.Version, pending.TargetVersion);
+        ComparableVersion currentVersion = default;
+        var currentParseable = current is not null
+            && TryParseComparableVersion(current.Version, out currentVersion);
+        if (current is not null
+            && !currentParseable
+            && pendingProcess is null
+            && !HasUpdateWorkerProcess(settings, pending.StartedAt))
+        {
+            return ToolUpdateRecoveryResult.Failed(
+                $"{DisplayName} 上次更新后的版本格式无法识别：{current.Version}");
+        }
+
+        var currentIsTarget = currentParseable && CompareVersions(currentVersion, targetVersion) >= 0;
         if (current is not null
             && !currentIsTarget
             && pendingProcess is null
@@ -286,7 +307,7 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
 
         var recovered = await WaitForTargetFingerprintAsync(
             settings,
-            pending.TargetVersion,
+            targetVersion,
             pending.StartedAt,
             pendingProcess,
             cancellationToken,
@@ -510,7 +531,11 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
         var numbers = new int[4];
         for (var index = 0; index < coreParts.Length; index++)
         {
-            if (!int.TryParse(coreParts[index], out numbers[index]) || numbers[index] < 0)
+            if (!int.TryParse(
+                    coreParts[index],
+                    NumberStyles.None,
+                    CultureInfo.InvariantCulture,
+                    out numbers[index]))
             {
                 return false;
             }
@@ -527,15 +552,9 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
         return true;
     }
 
-    protected static bool IsNewerVersion(string candidate, string current) =>
-        CompareVersions(candidate, current) > 0;
-
-    protected static bool IsVersionAtLeast(string current, string target) =>
-        CompareVersions(current, target) >= 0;
-
     private async Task<ToolVersionFingerprint?> WaitForTargetFingerprintAsync(
         AppSettings settings,
-        string targetVersion,
+        ComparableVersion targetVersion,
         DateTimeOffset startedAt,
         Process? process,
         CancellationToken cancellationToken,
@@ -544,10 +563,7 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(_updateTimeout);
         DateTimeOffset? noProcessSince = null;
-        var previousTargetFingerprint = initialTargetFingerprint is not null
-                                        && IsVersionAtLeast(initialTargetFingerprint.Version, targetVersion)
-            ? initialTargetFingerprint
-            : null;
+        var previousTargetFingerprint = initialTargetFingerprint;
         if (previousTargetFingerprint is not null)
         {
             try
@@ -566,7 +582,8 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
             try
             {
                 var fingerprint = await CaptureFingerprintAsync(settings, timeout.Token).ConfigureAwait(false);
-                if (IsVersionAtLeast(fingerprint.Version, targetVersion))
+                if (TryParseComparableVersion(fingerprint.Version, out var currentVersion)
+                    && CompareVersions(currentVersion, targetVersion) >= 0)
                 {
                     if (previousTargetFingerprint is not null
                         && SameFingerprint(previousTargetFingerprint, fingerprint)
@@ -748,32 +765,38 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
     private static bool TryGetMatchingProcess(int processId, string? expectedPath, out Process process)
     {
         process = null!;
+        Process? candidate = null;
         try
         {
-            var candidate = Process.GetProcessById(processId);
-            if (candidate.HasExited)
-            {
-                candidate.Dispose();
-                return false;
-            }
+            candidate = Process.GetProcessById(processId);
+            if (candidate.HasExited) return false;
 
-            if (!string.IsNullOrWhiteSpace(expectedPath)
-                && !string.Equals(
-                    Path.GetFullPath(candidate.MainModule?.FileName ?? string.Empty),
-                    Path.GetFullPath(expectedPath),
-                    StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrWhiteSpace(expectedPath))
             {
-                candidate.Dispose();
-                return false;
+                var candidatePath = candidate.MainModule?.FileName;
+                if (string.IsNullOrWhiteSpace(candidatePath)
+                    || !string.Equals(
+                        Path.GetFullPath(candidatePath),
+                        Path.GetFullPath(expectedPath),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
             }
 
             process = candidate;
+            candidate = null;
             return true;
         }
         catch (Exception exception) when (exception is ArgumentException or InvalidOperationException
+                                           or NotSupportedException or PathTooLongException
                                            or System.ComponentModel.Win32Exception)
         {
             return false;
+        }
+        finally
+        {
+            candidate?.Dispose();
         }
     }
 
@@ -816,49 +839,43 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
         && string.Equals(left.Sha256, right.Sha256, StringComparison.OrdinalIgnoreCase)
         && left.TotalLength == right.TotalLength;
 
-    private static int CompareVersions(string left, string right)
+    private static int CompareVersions(ComparableVersion leftVersion, ComparableVersion rightVersion)
     {
-        if (TryParseComparableVersion(left, out var leftVersion)
-            && TryParseComparableVersion(right, out var rightVersion))
+        for (var index = 0; index < leftVersion.Numbers.Length; index++)
         {
-            for (var index = 0; index < leftVersion.Numbers.Length; index++)
+            var numberComparison = leftVersion.Numbers[index].CompareTo(rightVersion.Numbers[index]);
+            if (numberComparison != 0)
             {
-                var numberComparison = leftVersion.Numbers[index].CompareTo(rightVersion.Numbers[index]);
-                if (numberComparison != 0)
-                {
-                    return numberComparison;
-                }
+                return numberComparison;
             }
-
-            if (leftVersion.PrereleaseIdentifiers.Length == 0)
-            {
-                return rightVersion.PrereleaseIdentifiers.Length == 0 ? 0 : 1;
-            }
-
-            if (rightVersion.PrereleaseIdentifiers.Length == 0)
-            {
-                return -1;
-            }
-
-            var commonLength = Math.Min(
-                leftVersion.PrereleaseIdentifiers.Length,
-                rightVersion.PrereleaseIdentifiers.Length);
-            for (var index = 0; index < commonLength; index++)
-            {
-                var identifierComparison = ComparePrereleaseIdentifiers(
-                    leftVersion.PrereleaseIdentifiers[index],
-                    rightVersion.PrereleaseIdentifiers[index]);
-                if (identifierComparison != 0)
-                {
-                    return identifierComparison;
-                }
-            }
-
-            return leftVersion.PrereleaseIdentifiers.Length
-                .CompareTo(rightVersion.PrereleaseIdentifiers.Length);
         }
 
-        return string.Compare(NormalizeVersion(left), NormalizeVersion(right), StringComparison.OrdinalIgnoreCase);
+        if (leftVersion.PrereleaseIdentifiers.Length == 0)
+        {
+            return rightVersion.PrereleaseIdentifiers.Length == 0 ? 0 : 1;
+        }
+
+        if (rightVersion.PrereleaseIdentifiers.Length == 0)
+        {
+            return -1;
+        }
+
+        var commonLength = Math.Min(
+            leftVersion.PrereleaseIdentifiers.Length,
+            rightVersion.PrereleaseIdentifiers.Length);
+        for (var index = 0; index < commonLength; index++)
+        {
+            var identifierComparison = ComparePrereleaseIdentifiers(
+                leftVersion.PrereleaseIdentifiers[index],
+                rightVersion.PrereleaseIdentifiers[index]);
+            if (identifierComparison != 0)
+            {
+                return identifierComparison;
+            }
+        }
+
+        return leftVersion.PrereleaseIdentifiers.Length
+            .CompareTo(rightVersion.PrereleaseIdentifiers.Length);
     }
 
     private static int ComparePrereleaseIdentifiers(string left, string right)

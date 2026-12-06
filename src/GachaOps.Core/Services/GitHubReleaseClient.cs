@@ -24,7 +24,7 @@ public sealed class GitHubReleaseClient : IGitHubReleaseClient
         string repository,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(repository) || repository.Count(character => character == '/') != 1)
+        if (!IsValidRepositoryName(repository))
         {
             throw new ArgumentException("GitHub 仓库名称无效。", nameof(repository));
         }
@@ -42,13 +42,29 @@ public sealed class GitHubReleaseClient : IGitHubReleaseClient
             .ConfigureAwait(false);
         using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
-        if (!document.RootElement.TryGetProperty("tag_name", out var tagNode)
+        if (document.RootElement.ValueKind != JsonValueKind.Object
+            || !document.RootElement.TryGetProperty("tag_name", out var tagNode)
+            || tagNode.ValueKind != JsonValueKind.String
             || string.IsNullOrWhiteSpace(tagNode.GetString()))
         {
             throw new InvalidDataException("官方版本接口未返回 tag_name。");
         }
 
         return tagNode.GetString()!;
+    }
+
+    private static bool IsValidRepositoryName(string? repository)
+    {
+        if (string.IsNullOrWhiteSpace(repository))
+        {
+            return false;
+        }
+
+        var parts = repository.Split('/');
+        return parts.Length == 2
+            && parts.All(part => part.Length > 0
+                && part is not ("." or "..")
+                && part.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_' or '.'));
     }
 
     private static HttpClient CreateClient()

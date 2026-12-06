@@ -38,21 +38,22 @@ public abstract class ProcessAutomationAdapter : IAutomationAdapter
 
     public bool IsProcessRunning(AppSettings settings)
     {
-        var executablePath = GetExecutablePath(settings);
-        return (!string.IsNullOrWhiteSpace(executablePath) && IsProcessAlreadyRunning(executablePath))
-            || IsProcessAlreadyRunning(ToolCatalog.Get(Id).Name);
+        var configuredName = Path.GetFileNameWithoutExtension(GetExecutablePath(settings));
+        var defaultName = Path.GetFileNameWithoutExtension(ToolCatalog.Get(Id).Name);
+        return IsProcessAlreadyRunning(configuredName)
+            || (!string.Equals(configuredName, defaultName, StringComparison.OrdinalIgnoreCase)
+                && IsProcessAlreadyRunning(defaultName));
     }
 
     public bool CanContinueAfterUnstartedFailure(AppSettings settings)
     {
-        var executablePath = GetExecutablePath(settings);
-        if (string.IsNullOrWhiteSpace(executablePath))
+        if (string.IsNullOrWhiteSpace(GetExecutablePath(settings)))
             return false;
         try
         {
             // No launch was attempted by this run. Reject any existing tool, including
             // another installation with the same name; absence is not game-exit evidence.
-            return !IsProcessAlreadyRunning(executablePath);
+            return !IsProcessRunning(settings);
         }
         catch (Exception exception) when (exception is InvalidOperationException
             or System.ComponentModel.Win32Exception or UnauthorizedAccessException or ArgumentException)
@@ -127,12 +128,17 @@ public abstract class ProcessAutomationAdapter : IAutomationAdapter
     {
     }
 
-    private static bool IsProcessAlreadyRunning(string executablePath)
+    private static bool IsProcessAlreadyRunning(string? processName)
     {
-        var processName = Path.GetFileNameWithoutExtension(executablePath);
-        foreach (var process in Process.GetProcessesByName(processName))
+        if (string.IsNullOrWhiteSpace(processName))
         {
-            using (process)
+            return false;
+        }
+
+        var processes = Process.GetProcessesByName(processName);
+        try
+        {
+            foreach (var process in processes)
             {
                 try
                 {
@@ -145,9 +151,21 @@ public abstract class ProcessAutomationAdapter : IAutomationAdapter
                 {
                     // The process exited during the check.
                 }
+                catch (System.ComponentModel.Win32Exception)
+                {
+                    // Conservatively treat an inaccessible matching process as still running.
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            foreach (var process in processes)
+            {
+                process.Dispose();
             }
         }
-
-        return false;
     }
 }

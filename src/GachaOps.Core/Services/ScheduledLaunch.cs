@@ -54,7 +54,8 @@ public static class ScheduledLaunch
         var triggerTime = request.Reminder ? time.Add(-NotificationService.ReminderLeadTime) : time;
         var trigger = localNow.Date + triggerTime.ToTimeSpan();
         scheduledDate = request.Reminder ? trigger.Add(NotificationService.ReminderLeadTime) : trigger;
-        if (zone.IsInvalidTime(trigger) || zone.IsAmbiguousTime(trigger)) return "时钟切换期间跳过定时";
+        if (zone.IsInvalidTime(trigger) || zone.IsAmbiguousTime(trigger)
+            || zone.IsInvalidTime(scheduledDate) || zone.IsAmbiguousTime(scheduledDate)) return "时钟切换期间跳过定时";
         if (localNow < trigger || localNow - trigger > TriggerTolerance
             || now < request.ReceivedAt || now - request.ReceivedAt > TriggerTolerance)
             return "已错过定时时刻，不补跑";
@@ -77,6 +78,8 @@ public static class ScheduledLaunch
 
 public sealed class ScheduledLaunchStore(string root)
 {
+    private static readonly object RunJournalGate = new();
+
     public bool TryClaim(ScheduledRequest request, DateTime date) =>
         TryClaim(request, date, static (stream, claims) => JsonSerializer.Serialize(stream, claims));
 
@@ -117,8 +120,16 @@ public sealed class ScheduledLaunchStore(string root)
     public void Record(ScheduledRequest request, string outcome)
     {
         Directory.CreateDirectory(root);
-        // The single instance serializes run records; reminders use a distinct journal.
         var path = Path.Combine(root, request.Reminder ? "scheduled-reminders.jsonl" : "scheduled-runs.jsonl");
-        File.AppendAllText(path, JsonSerializer.Serialize(new { At = DateTimeOffset.Now, request.Time, Outcome = outcome }) + Environment.NewLine);
+        var line = JsonSerializer.Serialize(new { At = DateTimeOffset.Now, request.Time, Outcome = outcome }) + Environment.NewLine;
+        if (request.Reminder)
+        {
+            DiagnosticJournal.Append(path, line);
+        }
+        else
+        {
+            // Run records come from the single main instance.
+            lock (RunJournalGate) File.AppendAllText(path, line);
+        }
     }
 }

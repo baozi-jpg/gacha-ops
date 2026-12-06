@@ -73,11 +73,14 @@ public partial class MainWindow : IWorkflowRunHost
     Task IWorkflowRunHost.RefreshHistoryAsync() => RefreshHistoryAsync();
 
     void IWorkflowRunHost.Minimize() => WindowState = WindowState.Minimized;
-    void IWorkflowRunHost.Restore() => RestoreWindowForInteraction();
+    void IWorkflowRunHost.Restore()
+    {
+        if (!_isClosePending && !_isClosing) RestoreWindowForInteraction();
+    }
     void IWorkflowRunHost.Close() => Close();
 
     bool IWorkflowRunHost.ShowMessage(string title, string message, bool warning, bool offerRerun) =>
-        AppDialog.ShowModal(this, title, message, warning ? AppDialogKind.Warning : AppDialogKind.Information,
+        !_isClosePending && !_isClosing && AppDialog.ShowModal(this, title, message, warning ? AppDialogKind.Warning : AppDialogKind.Information,
             confirmAction: offerRerun ? "临时补做" : null) == true;
 
     IReadOnlyList<WorkflowTaskSetting> IWorkflowRunHost.SelectRerunTasks(IReadOnlyList<WorkflowTaskSetting> tasks) =>

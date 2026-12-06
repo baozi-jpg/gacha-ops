@@ -41,7 +41,11 @@ public static class ToolDiscoveryService
 
     public static DiscoveryOutcome DiscoverBetterGiProfiles(string executablePath, string mode)
     {
-        var root = Path.GetDirectoryName(executablePath) ?? string.Empty;
+        if (!TryGetInstallationRoot(executablePath, out var root))
+        {
+            return DiscoveryOutcome.FromError("找不到 BetterGI 配置目录。");
+        }
+
         var folder = string.Equals(mode, "ScriptGroups", StringComparison.OrdinalIgnoreCase)
             ? Path.Combine(root, "User", "ScriptGroup")
             : Path.Combine(root, "User", "OneDragon");
@@ -50,11 +54,15 @@ public static class ToolDiscoveryService
 
     public static DiscoveryOutcome DiscoverMaaProfiles(string executablePath)
     {
-        var root = Path.GetDirectoryName(executablePath) ?? string.Empty;
+        if (!TryGetInstallationRoot(executablePath, out var root))
+        {
+            return DiscoveryOutcome.FromError("找不到 MAA 配置文件。");
+        }
+
         var path = Path.Combine(root, "config", "gui.new.json");
         try
         {
-            using var stream = File.OpenRead(path);
+            using var stream = OpenSharedRead(path);
             using var document = JsonDocument.Parse(stream);
             if (document.RootElement.ValueKind != JsonValueKind.Object
                 || !document.RootElement.TryGetProperty("Configurations", out var configurations)
@@ -94,15 +102,23 @@ public static class ToolDiscoveryService
         {
             return DiscoveryOutcome.FromError("MAA 配置文件无法读取。");
         }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
+        {
+            return DiscoveryOutcome.FromError("找不到 MAA 配置文件。");
+        }
     }
 
     public static DiscoveryOutcome DiscoverMaaEndInstances(string executablePath)
     {
-        var root = Path.GetDirectoryName(executablePath) ?? string.Empty;
+        if (!TryGetInstallationRoot(executablePath, out var root))
+        {
+            return DiscoveryOutcome.FromError("找不到 MaaEnd 配置文件。");
+        }
+
         var path = Path.Combine(root, "config", "mxu-MaaEnd.json");
         try
         {
-            using var stream = File.OpenRead(path);
+            using var stream = OpenSharedRead(path);
             using var document = JsonDocument.Parse(stream);
             if (document.RootElement.ValueKind != JsonValueKind.Object
                 || !document.RootElement.TryGetProperty("instances", out var instances)
@@ -148,16 +164,19 @@ public static class ToolDiscoveryService
         {
             return DiscoveryOutcome.FromError("MaaEnd 配置文件无法读取。");
         }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
+        {
+            return DiscoveryOutcome.FromError("找不到 MaaEnd 配置文件。");
+        }
     }
 
     public static bool HasEnabledMaaEndSelfExitTask(string executablePath, string instanceName)
     {
-        if (string.IsNullOrWhiteSpace(instanceName))
+        if (string.IsNullOrWhiteSpace(instanceName) || !TryGetInstallationRoot(executablePath, out var root))
         {
             return false;
         }
 
-        var root = Path.GetDirectoryName(executablePath) ?? string.Empty;
         var path = Path.Combine(root, "config", "mxu-MaaEnd.json");
         if (!File.Exists(path))
         {
@@ -166,7 +185,8 @@ public static class ToolDiscoveryService
 
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(path));
+            using var stream = OpenSharedRead(path);
+            using var document = JsonDocument.Parse(stream);
             if (document.RootElement.ValueKind != JsonValueKind.Object
                 || !document.RootElement.TryGetProperty("instances", out var instances)
                 || instances.ValueKind != JsonValueKind.Array)
@@ -210,15 +230,8 @@ public static class ToolDiscoveryService
             return tasks.EnumerateArray()
                 .Any(task => IsEnabledMaaEndSelfExitTask(task, controllerName));
         }
-        catch (JsonException)
-        {
-            return false;
-        }
-        catch (IOException)
-        {
-            return false;
-        }
-        catch (UnauthorizedAccessException)
+        catch (Exception exception) when (exception is JsonException or IOException
+            or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             return false;
         }
@@ -281,5 +294,18 @@ public static class ToolDiscoveryService
         {
             return DiscoveryOutcome.FromError("BetterGI 配置目录无法读取。");
         }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
+        {
+            return DiscoveryOutcome.FromError("找不到 BetterGI 配置目录。");
+        }
     }
+
+    private static bool TryGetInstallationRoot(string executablePath, out string root)
+    {
+        root = Path.GetDirectoryName(executablePath) ?? string.Empty;
+        return !string.IsNullOrWhiteSpace(root);
+    }
+
+    private static FileStream OpenSharedRead(string path) =>
+        new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 }

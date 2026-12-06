@@ -107,7 +107,15 @@ public sealed class QqNotificationService(HttpClient? client = null)
     private async Task<JsonDocument> RequestAsync(HttpRequestMessage request, CancellationToken ct)
     {
         using var response = await (client ?? DefaultClient).SendAsync(request, ct).ConfigureAwait(false);
-        var payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        JsonDocument payload;
+        try
+        {
+            payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        }
+        catch (JsonException) when (!response.IsSuccessStatusCode)
+        {
+            throw new QqApiException($"QQ 服务返回 HTTP {(int)response.StatusCode}");
+        }
         try
         {
             var root = payload.RootElement;

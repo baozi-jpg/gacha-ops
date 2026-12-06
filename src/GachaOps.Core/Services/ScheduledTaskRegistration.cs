@@ -19,7 +19,8 @@ public static class ScheduledTaskRegistration
 
     private static XDocument CreateDefinition(string executable, string userSid, string time, bool reminder, DateTime today)
     {
-        if (!Path.IsPathFullyQualified(executable) || !ScheduledLaunch.TryTime(time, out var parsed))
+        if (!Path.IsPathFullyQualified(executable) || Path.GetDirectoryName(executable) is not { Length: > 0 } directory
+            || !ScheduledLaunch.TryTime(time, out var parsed))
             throw new ArgumentException("定时启动路径或时间无效");
         var trigger = reminder ? parsed.Add(-NotificationService.ReminderLeadTime) : parsed;
         XElement E(string name, params object[] values) => new(TaskNamespace + name, values);
@@ -35,7 +36,7 @@ public static class ScheduledTaskRegistration
                 E("WakeToRun", false), E("ExecutionTimeLimit", "PT0S")),
             E("Actions", new XAttribute("Context", "User"), E("Exec", E("Command", executable),
                 E("Arguments", $"{(reminder ? "--scheduled-reminder" : "--scheduled-run")} {time}"),
-                E("WorkingDirectory", Path.GetDirectoryName(executable)!)))));
+                E("WorkingDirectory", directory)))));
     }
 
     public static SynchronizationResult Reconcile(AppSettings settings, string executable, string userSid,
@@ -56,8 +57,12 @@ public static class ScheduledTaskRegistration
 
         var registeredRunTimes = new HashSet<string>(StringComparer.Ordinal);
         var failures = new List<(string Task, string Operation, Exception Error)>();
-        foreach (var (name, _) in owned)
-            if (!desired.ContainsKey(name)) TryDisable(name);
+        foreach (var (name, definition) in owned)
+            if (!desired.ContainsKey(name)
+                && !string.Equals(
+                    ((string?)definition.Root?.Element(TaskNamespace + "Settings")?.Element(TaskNamespace + "Enabled"))?.Trim(),
+                    "false", StringComparison.OrdinalIgnoreCase))
+                TryDisable(name);
 
         foreach (var (name, (time, reminder, definition)) in desired)
         {

@@ -24,7 +24,8 @@ internal static class QqEmailNotificationService
         message.To.Add(recipient!);
         message.Subject = title;
         message.Body = new TextPart("plain") { Text = body };
-        using var smtp = client ?? new SmtpClient();
+        using var ownedClient = client is null ? new SmtpClient() : null;
+        var smtp = client ?? ownedClient!;
         smtp.SslProtocols = System.Security.Authentication.SslProtocols.Tls12 | System.Security.Authentication.SslProtocols.Tls13;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(NotificationService.SendTimeout);
@@ -35,7 +36,6 @@ internal static class QqEmailNotificationService
             await smtp.AuthenticateAsync(Encoding.UTF8, new System.Net.NetworkCredential(sender.Address, settings.AuthorizationCode),
                 timeout.Token).ConfigureAwait(false);
             await smtp.SendAsync(message, timeout.Token).ConfigureAwait(false);
-            // Disposal closes the connection without a second network wait after SMTP acceptance.
             return new(true, Channel: NotificationChannel.QqEmail);
         }
         catch (OperationCanceledException)
@@ -46,8 +46,21 @@ internal static class QqEmailNotificationService
         catch (AuthenticationException) { return Failure("邮件认证失败，请检查邮箱和授权码"); }
         catch (SmtpCommandException) { return Failure("邮件服务器拒绝请求，请检查邮箱设置"); }
         catch (SmtpProtocolException) { return Failure("邮件服务器响应异常"); }
+        catch (NotSupportedException) { return Failure("邮件服务器不支持所需认证方式"); }
         catch (SocketException) { return Failure("邮件服务器连接失败"); }
         catch (IOException) { return Failure("邮件连接读写失败"); }
+        finally
+        {
+            try
+            {
+                if (client?.IsConnected == true) client.Disconnect(quit: false);
+            }
+            catch (Exception exception) when (exception is IOException or SocketException or InvalidOperationException
+                                               or SmtpProtocolException or SmtpCommandException or OperationCanceledException)
+            {
+                // Cleanup must preserve the send result, including an accepted message.
+            }
+        }
     }
 
     private static NotificationDeliveryResult Failure(string error) => new(false, error, Channel: NotificationChannel.QqEmail);

@@ -12,7 +12,7 @@ internal static class ToolIconLoader
 {
     private const uint ShgfiIcon = 0x000000100;
     private const uint ShgfiLargeIcon = 0x000000000;
-    private readonly static ConcurrentDictionary<string, ImageSource?> Cache =
+    private readonly static ConcurrentDictionary<string, ImageSource> Cache =
         new(StringComparer.OrdinalIgnoreCase);
 
     public static ImageSource? Load(string executablePath)
@@ -22,7 +22,9 @@ internal static class ToolIconLoader
             return null;
         }
 
-        return Cache.GetOrAdd(executablePath, ExtractIcon);
+        if (Cache.TryGetValue(executablePath, out var cached)) return cached;
+        var image = ExtractIcon(executablePath);
+        return image is null ? null : Cache.GetOrAdd(executablePath, image);
     }
 
     private static ImageSource? ExtractIcon(string executablePath)
@@ -46,6 +48,10 @@ internal static class ToolIconLoader
                 BitmapSizeOptions.FromEmptyOptions());
             source.Freeze();
             return source;
+        }
+        catch (Exception error) when (error is ArgumentException or ExternalException)
+        {
+            return null;
         }
         finally
         {
