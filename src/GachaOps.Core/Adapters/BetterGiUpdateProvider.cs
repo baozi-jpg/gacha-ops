@@ -24,8 +24,17 @@ public sealed class BetterGiUpdateProvider : ToolUpdateProviderBase
     protected override string ReadVersion(AppSettings settings)
     {
         var info = FileVersionInfo.GetVersionInfo(settings.BetterGiPath);
-        return info.ProductVersion ?? info.FileVersion
-            ?? throw new InvalidOperationException("无法读取 BetterGI 版本。");
+        if (!string.IsNullOrWhiteSpace(info.ProductVersion))
+        {
+            return info.ProductVersion;
+        }
+
+        if (!string.IsNullOrWhiteSpace(info.FileVersion))
+        {
+            return info.FileVersion;
+        }
+
+        throw new InvalidDataException("无法读取 BetterGI 版本。");
     }
 
     protected override IReadOnlyList<string> GetFingerprintPaths(AppSettings settings) =>

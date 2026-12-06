@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using GachaOps.Core.Models;
 using GachaOps.Core.Services;
@@ -55,11 +56,11 @@ public sealed class MaaEndAdapter : ProcessAutomationAdapter
         var connectionRetry = line.Contains("连接失败，第 ", StringComparison.Ordinal)
             && line.TrimEnd().EndsWith(" 次重试...", StringComparison.Ordinal);
         var blockingFailure = line.Contains("连接失败", StringComparison.Ordinal) && !connectionRetry;
-        var startedWorkItemId = GetTaskEventId(line, "msg=Tasker.Task.Starting");
-        var succeededWorkItemId = GetTaskEventId(line, "msg=Tasker.Task.Succeeded");
-        var failedWorkItemId = GetTaskEventId(line, "msg=Tasker.Task.Failed");
-        var internalErrorDetail = failedWorkItemId is not null
-            ? GetFailedWorkItemDetail(line, taskLabels)
+        var startedWorkItemId = GetTaskEventId(line, "msg=Tasker.Task.Starting", out _);
+        var succeededWorkItemId = GetTaskEventId(line, "msg=Tasker.Task.Succeeded", out _);
+        var failedWorkItemId = GetTaskEventId(line, "msg=Tasker.Task.Failed", out var failedEntry);
+        var internalErrorDetail = failedWorkItemId is not null && failedEntry is not null
+            && taskLabels.TryGetValue(failedEntry, out var label) ? label
             : null;
         return new LogObservation(
             runCompleted,
@@ -102,11 +103,11 @@ public sealed class MaaEndAdapter : ProcessAutomationAdapter
         }
     }
 
-    private static string? GetTaskEventId(string line, string eventMarker)
+    private static string? GetTaskEventId(string line, string eventMarker, out string? entry)
     {
+        entry = null;
         var eventStart = line.IndexOf(eventMarker, StringComparison.Ordinal);
-        if (eventStart < 0
-            || line.Contains("\"entry\":\"MaaTaskerPostStop\"", StringComparison.Ordinal))
+        if (eventStart < 0)
         {
             return null;
         }
@@ -132,102 +133,26 @@ public sealed class MaaEndAdapter : ProcessAutomationAdapter
             return null;
         }
 
-        const string detailsMarker = "[details=";
-        var detailsStart = line.IndexOf(detailsMarker, eventStart, StringComparison.Ordinal);
-        var detailsEnd = detailsStart < 0
-            ? -1
-            : line.IndexOf("}]", detailsStart + detailsMarker.Length, StringComparison.Ordinal);
-        var nextTaskEvent = line.IndexOf(
-            "msg=Tasker.Task.",
-            eventStart + eventMarker.Length,
-            StringComparison.Ordinal);
-        if (detailsStart < 0
-            || detailsEnd < 0
-            || nextTaskEvent >= 0 && detailsEnd > nextTaskEvent)
-        {
-            return null;
-        }
+        const string marker = "[details=";
+        var details = line.IndexOf(marker, eventStart + eventMarker.Length, StringComparison.Ordinal);
+        var nextEvent = line.IndexOf("msg=Tasker.Task.", eventStart + eventMarker.Length, StringComparison.Ordinal);
+        if (details < 0 || (nextEvent >= 0 && nextEvent < details)) return null;
 
-        const string taskIdMarker = "\"task_id\":";
-        var taskIdStart = line.IndexOf(taskIdMarker, detailsStart, StringComparison.Ordinal);
-        if (taskIdStart < 0 || taskIdStart > detailsEnd)
-        {
-            return null;
-        }
-
-        taskIdStart += taskIdMarker.Length;
-        while (taskIdStart < line.Length && char.IsWhiteSpace(line[taskIdStart]))
-        {
-            taskIdStart++;
-        }
-
-        var taskIdEnd = taskIdStart;
-        while (taskIdEnd < line.Length && char.IsDigit(line[taskIdEnd]))
-        {
-            taskIdEnd++;
-        }
-
-        if (taskIdEnd == taskIdStart || taskIdEnd > detailsEnd)
-        {
-            return null;
-        }
-
-        var delimiterIndex = taskIdEnd;
-        while (delimiterIndex < detailsEnd && char.IsWhiteSpace(line[delimiterIndex]))
-        {
-            delimiterIndex++;
-        }
-
-        if (delimiterIndex > detailsEnd
-            || line[delimiterIndex] is not (',' or '}'))
-        {
-            return null;
-        }
-
-        return $"Px{line[processIdStart..processIdEnd]}:{line[taskIdStart..taskIdEnd]}";
-    }
-
-    private static string? GetFailedWorkItemDetail(
-        string line,
-        IReadOnlyDictionary<string, string> taskLabels)
-    {
-        var entry = GetTaskEntry(line, "msg=Tasker.Task.Failed");
-        return !string.IsNullOrWhiteSpace(entry)
-            && taskLabels.TryGetValue(entry, out var label)
-                ? label
-                : null;
-    }
-
-    private static string? GetTaskEntry(string line, string eventMarker)
-    {
-        var eventStart = line.IndexOf(eventMarker, StringComparison.Ordinal);
-        if (eventStart < 0)
-        {
-            return null;
-        }
-
-        const string detailsMarker = "[details=";
-        var detailsStart = line.IndexOf(detailsMarker, eventStart, StringComparison.Ordinal);
-        var detailsEnd = detailsStart < 0
-            ? -1
-            : line.IndexOf("}]", detailsStart + detailsMarker.Length, StringComparison.Ordinal);
-        if (detailsStart < 0 || detailsEnd < 0)
-        {
-            return null;
-        }
-
-        var jsonStart = detailsStart + detailsMarker.Length;
+        var bytes = Encoding.UTF8.GetBytes(line[(details + marker.Length)..]);
+        var reader = new Utf8JsonReader(bytes);
         try
         {
-            using var document = JsonDocument.Parse(line[jsonStart..(detailsEnd + 1)]);
-            return document.RootElement.TryGetProperty("entry", out var entry)
-                && entry.ValueKind == JsonValueKind.String
-                ? entry.GetString()
-                : null;
+            using var document = JsonDocument.ParseValue(ref reader);
+            var suffix = bytes.AsSpan((int)reader.BytesConsumed).TrimStart(" \t"u8);
+            var root = document.RootElement;
+            if (suffix.IsEmpty || suffix[0] != (byte)']' || root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("task_id", out var taskId) || taskId.ValueKind != JsonValueKind.Number) return null;
+            var id = taskId.GetRawText();
+            if (!id.All(char.IsAsciiDigit)) return null;
+            if (root.TryGetProperty("entry", out var name) && name.ValueKind == JsonValueKind.String)
+                entry = name.GetString();
+            return entry == "MaaTaskerPostStop" ? null : $"Px{line[processIdStart..processIdEnd]}:{id}";
         }
-        catch (JsonException)
-        {
-            return null;
-        }
+        catch (JsonException) { return null; }
     }
 }

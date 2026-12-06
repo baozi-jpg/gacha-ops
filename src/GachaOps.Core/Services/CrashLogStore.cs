@@ -15,7 +15,6 @@ public sealed class CrashLogStore
     private readonly string _crashPath;
     private readonly TimeProvider _timeProvider;
     private readonly JsonSerializerOptions _options = new() { WriteIndented = false };
-    private readonly object _writeGate = new();
 
     public CrashLogStore(string? appDataRoot = null, TimeProvider? timeProvider = null)
     {
@@ -30,7 +29,7 @@ public sealed class CrashLogStore
     {
         try
         {
-            lock (_writeGate)
+            DiagnosticJournal.WithExclusiveAccess(_crashPath, () =>
             {
                 var directory = Path.GetDirectoryName(_crashPath)
                     ?? throw new InvalidOperationException("崩溃记录路径没有父目录。");
@@ -46,8 +45,8 @@ public sealed class CrashLogStore
                     Limit(exception.StackTrace, StackTraceLengthLimit));
                 var line = JsonSerializer.Serialize(record, _options) + Environment.NewLine;
                 File.AppendAllText(_crashPath, line, Utf8WithoutBom);
-                return true;
-            }
+            });
+            return true;
         }
         catch (Exception)
         {
@@ -60,11 +59,8 @@ public sealed class CrashLogStore
     {
         try
         {
-            lock (_writeGate)
-            {
-                PruneCore();
-                return true;
-            }
+            DiagnosticJournal.WithExclusiveAccess(_crashPath, PruneCore);
+            return true;
         }
         catch (Exception)
         {

@@ -169,7 +169,7 @@ internal static class QqNotificationTests
         binding = await new QqNotificationService(brokenClient).BindAsync(Qq, _ => { });
         Check(failed.Error == "QQ HTTP 请求失败（ConnectionError）" && binding.Error == failed.Error,
             "网络异常只保留框架分类，不泄漏原始异常");
-        using var redirected = new FakeHttp((_, _) => Task.FromResult(Json("{}", HttpStatusCode.Redirect)));
+        using var redirected = new FakeHttp((_, _) => Task.FromResult(Json("<html>redirect</html>", HttpStatusCode.Redirect)));
         using var redirectedClient = new HttpClient(redirected);
         failed = await new QqNotificationService(redirectedClient).SendAsync(Qq, "测试", "正文");
         Check(failed.Error == "QQ 服务返回 HTTP 302" && redirected.Calls == 1, "重定向不是成功且不继续发送");

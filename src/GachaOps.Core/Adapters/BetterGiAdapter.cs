@@ -45,7 +45,7 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
         }
 
         startInfo.ArgumentList.Add("--startOneDragon");
-        startInfo.ArgumentList.Add(settings.BetterGiProfile);
+        startInfo.ArgumentList.Add(settings.BetterGiProfile.Trim());
     }
 
     protected override Func<string, LogObservation> CreateLogObserver(AppSettings settings)
@@ -54,18 +54,44 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
             settings.BetterGiMode,
             "ScriptGroups",
             StringComparison.OrdinalIgnoreCase);
-        var pendingGroups = scriptGroupsMode
-            ? SplitGroups(settings.BetterGiProfile).ToHashSet(StringComparer.Ordinal)
-            : null;
+        Dictionary<string, int>? pendingGroupCounts = null;
+        if (scriptGroupsMode)
+        {
+            pendingGroupCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var group in SplitGroups(settings.BetterGiProfile))
+            {
+                pendingGroupCounts[group] = pendingGroupCounts.TryGetValue(group, out var count)
+                    ? count + 1
+                    : 1;
+            }
+        }
         var taskRunnerErrorPending = false;
         return line =>
         {
-            var runCompleted = scriptGroupsMode
-                ? GetCompletedScriptGroupName(line) is { } completedGroup
-                    && pendingGroups!.Remove(completedGroup)
-                    && pendingGroups.Count == 0
-                : line.Contains("一条龙和配置组任务结束", StringComparison.Ordinal)
+            var runCompleted = false;
+            if (scriptGroupsMode)
+            {
+                if (pendingGroupCounts is { Count: > 0 }
+                    && GetCompletedScriptGroupName(line) is { } completedGroup
+                    && pendingGroupCounts.TryGetValue(completedGroup, out var remaining))
+                {
+                    if (remaining <= 1)
+                    {
+                        pendingGroupCounts.Remove(completedGroup);
+                    }
+                    else
+                    {
+                        pendingGroupCounts[completedGroup] = remaining - 1;
+                    }
+
+                    runCompleted = pendingGroupCounts.Count == 0;
+                }
+            }
+            else
+            {
+                runCompleted = line.Contains("一条龙和配置组任务结束", StringComparison.Ordinal)
                     || line.Contains("一条龙任务结束", StringComparison.Ordinal);
+            }
 
             var terminalTaskError = false;
             if (IsTaskRunnerErrorHeader(line))
@@ -74,8 +100,11 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
             }
             else if (taskRunnerErrorPending && !string.IsNullOrWhiteSpace(line))
             {
-                terminalTaskError = true;
                 taskRunnerErrorPending = false;
+                if (!IsLogEntryHeader(line))
+                {
+                    terminalTaskError = true;
+                }
             }
 
             return CreateObservation(line, runCompleted, terminalTaskError);
@@ -102,7 +131,15 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
 
     private static bool IsTaskRunnerErrorHeader(string line) =>
         line.Contains("] [ERR] [", StringComparison.Ordinal)
-        && line.EndsWith("BetterGenshinImpact.GameTask.TaskRunner", StringComparison.Ordinal);
+        && line.TrimEnd().EndsWith("BetterGenshinImpact.GameTask.TaskRunner", StringComparison.Ordinal);
+
+    private static bool IsLogEntryHeader(string line) =>
+        line.Contains("] [INF] [", StringComparison.Ordinal)
+        || line.Contains("] [WRN] [", StringComparison.Ordinal)
+        || line.Contains("] [ERR] [", StringComparison.Ordinal)
+        || line.Contains("] [DBG] [", StringComparison.Ordinal)
+        || line.Contains("] [FTL] [", StringComparison.Ordinal)
+        || line.Contains("] [VRB] [", StringComparison.Ordinal);
 
     private static string? GetTerminalTaskErrorDetail(string line)
     {
@@ -135,11 +172,30 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
             return;
         }
 
-        var root = Path.GetDirectoryName(settings.BetterGiPath) ?? string.Empty;
+        var root = Path.GetDirectoryName(settings.BetterGiPath);
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            issues.Add("无法确定 BetterGI 安装目录，请重新选择程序文件。");
+            return;
+        }
+
         if (string.Equals(settings.BetterGiMode, "ScriptGroups", StringComparison.OrdinalIgnoreCase))
         {
-            foreach (var group in SplitGroups(settings.BetterGiProfile))
+            var groups = SplitGroups(settings.BetterGiProfile);
+            if (groups.Count == 0)
             {
+                issues.Add("尚未选择 BetterGI 配置。");
+                return;
+            }
+
+            foreach (var group in groups)
+            {
+                if (!IsSafeProfileName(group))
+                {
+                    issues.Add($"BetterGI 配置组名称无效：{group}");
+                    continue;
+                }
+
                 var path = Path.Combine(root, "User", "ScriptGroup", $"{group}.json");
                 ValidateProfileConfiguration(path, group, "配置组", issues);
             }
@@ -147,8 +203,15 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
             return;
         }
 
-        var profilePath = Path.Combine(root, "User", "OneDragon", $"{settings.BetterGiProfile}.json");
-        ValidateProfileConfiguration(profilePath, settings.BetterGiProfile, "一条龙配置", issues);
+        var profileName = settings.BetterGiProfile.Trim();
+        if (!IsSafeProfileName(profileName))
+        {
+            issues.Add($"BetterGI 一条龙配置名称无效：{profileName}");
+            return;
+        }
+
+        var profilePath = Path.Combine(root, "User", "OneDragon", $"{profileName}.json");
+        ValidateProfileConfiguration(profilePath, profileName, "一条龙配置", issues);
     }
 
     private static void ValidateProfileConfiguration(string path, string name, string kind, ICollection<string> issues)
@@ -156,7 +219,7 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
         var label = $"BetterGI {kind}";
         try
         {
-            using var stream = File.OpenRead(path);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var document = JsonDocument.Parse(stream, ProfileJsonOptions);
             if (document.RootElement.ValueKind != JsonValueKind.Object)
                 issues.Add($"{label}文件结构无效：{name}");
@@ -166,7 +229,18 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
         catch (JsonException) { issues.Add($"{label}文件已损坏：{name}"); }
         catch (IOException) { issues.Add($"{label}文件无法读取：{name}"); }
         catch (UnauthorizedAccessException) { issues.Add($"{label}文件无法访问：{name}"); }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
+        {
+            issues.Add($"{label}路径无效：{name}");
+        }
     }
+
+    private static bool IsSafeProfileName(string name) =>
+        !string.IsNullOrWhiteSpace(name)
+        && name is not ("." or "..")
+        && !name.Contains(Path.DirectorySeparatorChar)
+        && !name.Contains(Path.AltDirectorySeparatorChar)
+        && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
 
     private static IReadOnlyList<string> SplitGroups(string value)
     {
@@ -182,11 +256,18 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
             return false;
         }
 
-        var root = Path.GetDirectoryName(settings.BetterGiPath) ?? string.Empty;
-        var profilePath = Path.Combine(root, "User", "OneDragon", $"{settings.BetterGiProfile}.json");
+        var root = Path.GetDirectoryName(settings.BetterGiPath);
+        var profileName = settings.BetterGiProfile.Trim();
+        if (string.IsNullOrWhiteSpace(root) || !IsSafeProfileName(profileName))
+        {
+            return false;
+        }
+
+        var profilePath = Path.Combine(root, "User", "OneDragon", $"{profileName}.json");
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(profilePath), ProfileJsonOptions);
+            using var stream = new FileStream(profilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var document = JsonDocument.Parse(stream, ProfileJsonOptions);
             if (document.RootElement.ValueKind != JsonValueKind.Object
                 || !document.RootElement.TryGetProperty("CompletionAction", out var completionAction)
                 || completionAction.ValueKind != JsonValueKind.String)
@@ -196,15 +277,8 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
 
             return completionAction.GetString()?.Trim() is "关闭软件" or "关闭游戏和软件";
         }
-        catch (JsonException)
-        {
-            return false;
-        }
-        catch (IOException)
-        {
-            return false;
-        }
-        catch (UnauthorizedAccessException)
+        catch (Exception exception) when (exception is JsonException or IOException
+            or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             return false;
         }

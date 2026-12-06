@@ -205,21 +205,26 @@ public sealed class WorkflowRunner(
         var startedAt = DateTimeOffset.Now;
         string? summaryReason = null;
         string? completionWarning = null;
-        var startNotified = 0;
+        const string scheduledSaveFailure = "定时结果保存失败";
+        var scheduledResultSaved = true;
+        Task? startNotification = null;
         var tasksStarted = 0;
         var cancelledByUser = false;
         var scheduledDesktopBlocked = false;
+        var stopRequested = false;
         var shouldRerunAutomatically = false;
         IReadOnlyList<WorkflowTaskSetting> rerunTasks = [];
-        Task startNotification = Task.CompletedTask;
         void ReportStatus(ToolStatusUpdate update)
         {
             host.OnToolStatus(update);
-            if (update.State == RunState.Running) Interlocked.Exchange(ref tasksStarted, 1);
-            if (scheduledRequest is not null && update.State == RunState.Running
-                && Interlocked.CompareExchange(ref startNotified, 1, 0) == 0)
-                startNotification = SendNotificationAsync(settingsForRun, RunNotificationKind.Started,
-                    "GachaOps · 已开始", NotificationService.StartedBody(workflowTasks.Select(task => ToolCatalog.Get(task.ToolId).Name)), scheduledRequest.Time);
+            if (update.State == RunState.Running && Interlocked.Exchange(ref tasksStarted, 1) == 0
+                && scheduledRequest is not null)
+            {
+                startNotification = Task.Run(() => SendNotificationAsync(settingsForRun, RunNotificationKind.Started,
+                    "GachaOps · 已开始",
+                    NotificationService.StartedBody(workflowTasks.Select(task => ToolCatalog.Get(task.ToolId).Name)),
+                    scheduledRequest.Time));
+            }
         }
         async Task<bool> CanProceedAsync(IReadOnlyList<WorkflowTaskSetting> tasks, bool showCountdown)
         {
@@ -279,117 +284,135 @@ public sealed class WorkflowRunner(
         _queue.LogReceived += host.OnToolLog;
         preparation.UpdateActivityChanged += host.OnToolUpdateActivity;
         IReadOnlyList<ToolPreparationWarning> updateWarnings = [];
-        try
+        async Task ExecuteCoreAsync()
         {
-            if (automaticRerun)
+            try
             {
-                if (!await CanProceedAsync(workflowTasks, showCountdown: true))
+                if (automaticRerun)
+                {
+                    if (!await CanProceedAsync(workflowTasks, showCountdown: true))
+                        return;
+                    host.SetStatus("正在准备启动", WorkflowRunTone.Information);
+                }
+
+                ToolPreparationResult prepared;
+                using (var preparationCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                           monitoringCancellation))
+                {
+                    _preparationCancellation = preparationCancellation;
+                    try
+                    {
+                        prepared = await preparation.PrepareAsync(adapters, workflowTasks, settingsForRun,
+                            preparationCancellation.Token, monitoringCancellation);
+                    }
+                    finally
+                    {
+                        _preparationCancellation = null;
+                    }
+                }
+
+                workflowRunId = prepared.WorkflowRunId;
+                if (!prepared.Cancelled && prepared.UpdatedItems.Count > 0)
+                {
+                    await host.ShowToolUpdateCompletionAsync(prepared.UpdatedItems);
+                }
+                else
+                {
+                    host.HideToolUpdateOverlay();
+                }
+                if (prepared.Warnings.Count > 0)
+                {
+                    updateWarnings = prepared.Warnings;
+                    host.LogToolUpdateWarnings(updateWarnings);
+                }
+
+                foreach (var record in prepared.HistoryRecords)
+                {
+                    runHistory.Record(record);
+                }
+
+                foreach (var issue in prepared.Issues)
+                {
+                    host.OnToolStatus(new ToolStatusUpdate(
+                        issue.ToolId,
+                        issue.State,
+                        issue.Message,
+                        WorkflowRunId: issue.WorkflowRunId,
+                        TaskExecutionId: issue.TaskExecutionId,
+                        Channel: issue.Channel));
+                }
+
+                if (prepared.Cancelled)
+                {
+                    cancelledByUser = true;
+                    summaryReason = "已取消本次启动";
+                    historyPersisted = await runHistory.WaitForWritesAsync();
+                    host.SetStatus(!historyPersisted ? "已取消本次启动，且历史保存失败"
+                            : prepared.Warnings.Count > 0 ? "已停止等待，请检查工具更新" : "已取消本次启动",
+                        WorkflowRunTone.Warning);
                     return;
-                host.SetStatus("正在准备启动", WorkflowRunTone.Information);
-            }
+                }
 
-            using var preparationCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-                monitoringCancellation);
-            _preparationCancellation = preparationCancellation;
-            var prepared = await preparation.PrepareAsync(adapters, workflowTasks, settingsForRun,
-                preparationCancellation.Token, monitoringCancellation);
-            workflowRunId = prepared.WorkflowRunId;
-            if (!prepared.Cancelled && prepared.UpdatedItems.Count > 0)
-            {
-                await host.ShowToolUpdateCompletionAsync(prepared.UpdatedItems);
-            }
-            else
-            {
-                host.HideToolUpdateOverlay();
-            }
-            if (prepared.Warnings.Count > 0)
-            {
-                updateWarnings = prepared.Warnings;
-                host.LogToolUpdateWarnings(updateWarnings);
-            }
-            _preparationCancellation = null;
-
-            foreach (var record in prepared.HistoryRecords)
-            {
-                runHistory.Record(record);
-            }
-
-            foreach (var issue in prepared.Issues)
-            {
-                host.OnToolStatus(new ToolStatusUpdate(
-                    issue.ToolId,
-                    issue.State,
-                    issue.Message,
-                    WorkflowRunId: issue.WorkflowRunId,
-                    TaskExecutionId: issue.TaskExecutionId,
-                    Channel: issue.Channel));
-            }
-
-            if (prepared.Cancelled)
-            {
-                cancelledByUser = true;
-                summaryReason = "已取消本次启动";
-                historyPersisted = await runHistory.WaitForWritesAsync();
-                host.SetStatus(!historyPersisted ? "已取消本次启动，且历史保存失败"
-                        : prepared.Warnings.Count > 0 ? "已停止等待，请检查工具更新" : "已取消本次启动",
-                    WorkflowRunTone.Warning);
-                return;
-            }
-
-            if (!prepared.Succeeded)
-            {
-                historyPersisted = await runHistory.WaitForWritesAsync();
-                host.SetStatus("本轮任务未启动", WorkflowRunTone.Warning);
-                var reason = prepared.BlockReason ?? "启动准备失败，请检查配置或安装";
-                summaryReason = reason;
-                completionWarning = historyPersisted ? reason : $"{reason}{Environment.NewLine}历史保存失败";
-                return;
-            }
-
-            if (prepared.RunnableTasks.Count > 0)
-            {
-                if (!await CanProceedAsync(prepared.RunnableTasks, showCountdown: startedAutomatically && !automaticRerun))
-                    return;
-
-                host.QueueControlsChanged(canStop: true);
-                host.SetStatus("任务队列正在运行", WorkflowRunTone.Information);
-                if (!startedAutomatically) host.Minimize();
-
-                var runTask = _queue.RunAsync(adapters, prepared.RunnableTasks, settingsForRun, monitoringCancellation,
-                    prepared.WorkflowRunId);
-                queueResult = await runTask;
-                if (_queue.StartupBlockReason is { } blockReason)
+                if (!prepared.Succeeded)
                 {
                     historyPersisted = await runHistory.WaitForWritesAsync();
                     host.SetStatus("本轮任务未启动", WorkflowRunTone.Warning);
-                    summaryReason = blockReason;
-                    completionWarning = historyPersisted ? blockReason : $"{blockReason}{Environment.NewLine}历史保存失败";
+                    var reason = prepared.BlockReason ?? "启动准备失败，请检查配置或安装";
+                    summaryReason = reason;
+                    completionWarning = historyPersisted ? reason : $"{reason}{Environment.NewLine}历史保存失败";
                     return;
                 }
+
+                if (prepared.RunnableTasks.Count > 0)
+                {
+                    if (!await CanProceedAsync(prepared.RunnableTasks, showCountdown: startedAutomatically && !automaticRerun))
+                        return;
+
+                    host.QueueControlsChanged(canStop: true);
+                    host.SetStatus("任务队列正在运行", WorkflowRunTone.Information);
+                    if (!startedAutomatically) host.Minimize();
+
+                    var runTask = _queue.RunAsync(adapters, prepared.RunnableTasks, settingsForRun, monitoringCancellation,
+                        prepared.WorkflowRunId);
+                    queueResult = await runTask;
+                    if (_queue.StartupBlockReason is { } blockReason)
+                    {
+                        historyPersisted = await runHistory.WaitForWritesAsync();
+                        host.SetStatus("本轮任务未启动", WorkflowRunTone.Warning);
+                        summaryReason = blockReason;
+                        completionWarning = historyPersisted ? blockReason : $"{blockReason}{Environment.NewLine}历史保存失败";
+                        return;
+                    }
+                }
+                if (runHistory.GetRecords().Any(record => record.State is
+                    RunState.Failed or RunState.TimedOut or RunState.Skipped or RunState.Cancelled))
+                    queueResult = QueueRunResult.NotAllPlannedTasksCompleted;
+                queueFinished = true;
+                historyPersisted = await runHistory.WaitForWritesAsync();
             }
-            if (runHistory.GetRecords().Any(record => record.State is
-                RunState.Failed or RunState.TimedOut or RunState.Skipped or RunState.Cancelled))
-                queueResult = QueueRunResult.NotAllPlannedTasksCompleted;
-            queueFinished = true;
-            historyPersisted = await runHistory.WaitForWritesAsync();
+            catch (OperationCanceledException)
+            {
+                cancelledByUser = true;
+                summaryReason = "本轮已取消";
+                historyPersisted = await runHistory.WaitForWritesAsync();
+                // Closing GachaOps stops monitoring only; adapters never kill the external process.
+            }
+            catch (Exception exception) when (exception is InvalidOperationException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            {
+                summaryReason = "本次运行未完成";
+                crashLog.TryWrite("Workflow", exception);
+                historyPersisted = await runHistory.WaitForWritesAsync();
+                host.SetStatus("本次运行未完成", WorkflowRunTone.Error);
+                var details = WorkflowAutomationPolicy.CreateCompletionWithErrorsMessage(
+                    QueueRunResult.NotAllPlannedTasksCompleted, runHistory.GetRecords(),
+                    host.IsClosing || monitoringCancellation.IsCancellationRequested, historyPersisted, workflowTasks, updateWarnings);
+                completionWarning = details;
+            }
         }
-        catch (OperationCanceledException)
+
+        try
         {
-            cancelledByUser = true;
-            summaryReason = "本轮已取消";
-            // Closing GachaOps stops monitoring only; adapters never kill the external process.
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-        {
-            summaryReason = "本次运行未完成";
-            crashLog.TryWrite("Workflow", exception);
-            historyPersisted = await runHistory.WaitForWritesAsync();
-            host.SetStatus("本次运行未完成", WorkflowRunTone.Error);
-            var details = WorkflowAutomationPolicy.CreateCompletionWithErrorsMessage(
-                QueueRunResult.NotAllPlannedTasksCompleted, runHistory.GetRecords(),
-                host.IsClosing || monitoringCancellation.IsCancellationRequested, historyPersisted, workflowTasks, updateWarnings);
-            completionWarning = details;
-            return;
+            await ExecuteCoreAsync();
         }
         finally
         {
@@ -404,24 +427,46 @@ public sealed class WorkflowRunner(
                 try { _scheduledStore.Record(scheduledRequest, summaryReason ?? queueResult.ToString()); }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
-                    historyPersisted = false;
-                    completionWarning = "定时结果保存失败，请查看本轮详情";
+                    scheduledResultSaved = false;
+                    var warning = $"{scheduledSaveFailure}，请查看本轮详情";
+                    completionWarning = string.IsNullOrEmpty(completionWarning)
+                        ? warning
+                        : $"{completionWarning}{Environment.NewLine}{warning}";
                     crashLog.TryWrite("ScheduledHistory", exception);
                 }
             }
-            await startNotification;
+            // The queue has returned after publishing its final status events.
+            if (startNotification is not null)
+            {
+                try { await startNotification; }
+                catch (Exception exception)
+                {
+                    crashLog.TryWrite("StartNotification", exception);
+                }
+            }
             var runRecords = runHistory.GetRecords();
             rerunTasks = WorkflowAutomationPolicy.CreateRerunTasks(workflowTasks, runRecords);
             _rerunSource = rerunTasks.Count > 0 ? new(workflowRunId, settingsForRun, rerunTasks) : null;
-            shouldRerunAutomatically = WorkflowAutomationPolicy.ShouldRerunAutomatically(
+            stopRequested = StopAfterCurrentRequested;
+            // A stop request suppresses automatic exit even if there was no later task to skip.
+            if (stopRequested && queueFinished && workflowTasks.Count > 0 && rerunTasks.Count == 0
+                && runRecords.All(record => record.State == RunState.Succeeded))
+                queueResult = QueueRunResult.AllPlannedTasksCompleted;
+            shouldRerunAutomatically = scheduledResultSaved && WorkflowAutomationPolicy.ShouldRerunAutomatically(
                 settingsForRun, parentWorkflowRunId is not null, queueFinished, historyPersisted,
-                cancelledByUser || StopAfterCurrentRequested || host.IsClosePending || host.IsClosing
+                cancelledByUser || stopRequested || host.IsClosePending || host.IsClosing
                     || monitoringCancellation.IsCancellationRequested,
                 runRecords, updateWarnings);
             var summary = WorkflowRunSummary.Create(workflowRunId, startedAt, endedAt,
                 workflowTasks, runRecords, queueResult, historyPersisted, summaryReason, updateWarnings,
                 tasksStarted: Volatile.Read(ref tasksStarted) != 0,
                 skippedScheduledTime: scheduledDesktopBlocked ? scheduledRequest?.Time : null);
+            if (!scheduledResultSaved)
+                summary = summary with
+                {
+                    Body = $"{summary.Body}{Environment.NewLine}{scheduledSaveFailure}",
+                    Details = $"{scheduledSaveFailure}{Environment.NewLine}{summary.Details}"
+                };
             if (parentWorkflowRunId is { } parentId)
                 summary = summary with
                 {
@@ -432,12 +477,21 @@ public sealed class WorkflowRunner(
                 summary = summary with { Body = summary.Body + Environment.NewLine + "将尝试自动补做一次" };
             LastSummary = summary;
             host.SummaryChanged();
-            if (!cancelledByUser && !StopAfterCurrentRequested)
+            if (!cancelledByUser && !stopRequested
+                && !monitoringCancellation.IsCancellationRequested
+                && !host.IsClosing && !host.IsClosePending)
             {
-                var delivery = await SendNotificationAsync(settingsForRun, RunNotificationKind.Result,
-                    summary.Title, summary.Body, scheduledRequest?.Time);
-                if (scheduledRequest is not null && completionWarning is not null && delivery.Error is { } error)
-                    completionWarning += $"{Environment.NewLine}通知发送失败：{error}";
+                try
+                {
+                    var delivery = await SendNotificationAsync(settingsForRun, RunNotificationKind.Result,
+                        summary.Title, summary.Body, scheduledRequest?.Time);
+                    if (scheduledRequest is not null && completionWarning is not null && delivery.Error is { } error)
+                        completionWarning += $"{Environment.NewLine}通知发送失败：{error}";
+                }
+                catch (Exception exception)
+                {
+                    crashLog.TryWrite("ResultNotification", exception);
+                }
             }
             else
                 NotificationService.RecordDelivery(RunNotificationKind.Result,
@@ -469,6 +523,10 @@ public sealed class WorkflowRunner(
                 {
                     host.SetStatus("任务完成，但历史保存失败", WorkflowRunTone.Error);
                 }
+                else if (!scheduledResultSaved)
+                {
+                    host.SetStatus($"任务完成，但{scheduledSaveFailure}", WorkflowRunTone.Warning);
+                }
                 else if (updateWarnings.Count > 0)
                 {
                     host.SetStatus("任务完成，更新需检查", WorkflowRunTone.Warning);
@@ -478,7 +536,23 @@ public sealed class WorkflowRunner(
                     host.SetStatus("任务已完成", WorkflowRunTone.Success);
                 }
             }
-            if (completionWarning is not null && !host.IsClosing && !monitoringCancellation.IsCancellationRequested)
+        }
+
+        var shutdownCancellationRequested = host.IsClosing
+            || monitoringCancellation.IsCancellationRequested
+            || host.HasShutdownStarted;
+        if (shutdownCancellationRequested || cancelledByUser) return;
+
+        if (shouldRerunAutomatically && !host.IsClosePending)
+        {
+            await RunRoundAsync(rerunTasks, settingsForRun, startedAutomatically: true,
+                parentWorkflowRunId: workflowRunId, automaticRerun: true);
+            return;
+        }
+
+        if (!queueFinished)
+        {
+            if (completionWarning is not null)
             {
                 if (scheduledDesktopBlocked)
                 {
@@ -487,24 +561,17 @@ public sealed class WorkflowRunner(
                 }
                 else await WarnAndOfferRerunAsync(completionWarning);
             }
-        }
-
-        if (shouldRerunAutomatically && !host.IsClosePending && !host.IsClosing && !monitoringCancellation.IsCancellationRequested)
-        {
-            await RunRoundAsync(rerunTasks, settingsForRun, startedAutomatically: true,
-                parentWorkflowRunId: workflowRunId, automaticRerun: true);
             return;
         }
 
-        var shutdownCancellationRequested = host.IsClosing
-            || monitoringCancellation.IsCancellationRequested
-            || host.HasShutdownStarted;
-        if (_scheduledSkipReports == 0 && WorkflowAutomationPolicy.ShouldExitAfterCompletion(
+        var completedRecords = runHistory.GetRecords();
+        if (!stopRequested && scheduledResultSaved && _scheduledSkipReports == 0
+            && WorkflowAutomationPolicy.ShouldExitAfterCompletion(
                 settingsForRun,
                 queueResult,
                 shutdownCancellationRequested,
                 historyPersisted,
-                runHistory.GetRecords(),
+                completedRecords,
                 updateWarnings))
         {
             host.Close();
@@ -512,15 +579,18 @@ public sealed class WorkflowRunner(
         }
 
         var completionWithErrorsMessage = WorkflowAutomationPolicy.CreateCompletionWithErrorsMessage(
-            queueResult,
-            runHistory.GetRecords(),
-            shutdownCancellationRequested,
-            historyPersisted,
-            workflowTasks,
-            updateWarnings);
-        if (completionWithErrorsMessage is not null)
+                queueResult,
+                completedRecords,
+                shutdownCancellationRequested,
+                historyPersisted,
+                workflowTasks,
+                updateWarnings);
+        var finalWarning = completionWithErrorsMessage is not null && completionWarning is not null
+            ? $"{completionWithErrorsMessage}{Environment.NewLine}{completionWarning}"
+            : completionWithErrorsMessage ?? completionWarning;
+        if (finalWarning is not null)
         {
-            await WarnAndOfferRerunAsync(completionWithErrorsMessage);
+            await WarnAndOfferRerunAsync(finalWarning);
         }
     }
 
@@ -556,6 +626,7 @@ public sealed class WorkflowRunner(
             if (updateSummary)
             {
                 // An independent skip can replace the displayed summary while a previous round's rerun offer is open.
+                _rerunSource = null;
                 LastSummary = report.Summary;
                 host.SummaryChanged();
                 host.SetStatus(message, WorkflowRunTone.Warning);

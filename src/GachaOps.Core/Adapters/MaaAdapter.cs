@@ -72,11 +72,16 @@ public sealed class MaaAdapter : ProcessAutomationAdapter
             return;
         }
 
-        var root = Path.GetDirectoryName(settings.MaaPath) ?? string.Empty;
+        var root = Path.GetDirectoryName(settings.MaaPath);
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            return;
+        }
+
         var configPath = Path.Combine(root, "config", "gui.new.json");
         try
         {
-            using var stream = File.OpenRead(configPath);
+            using var stream = new FileStream(configPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var document = JsonDocument.Parse(stream);
             var rootNode = document.RootElement;
             if (rootNode.ValueKind != JsonValueKind.Object
@@ -121,33 +126,33 @@ public sealed class MaaAdapter : ProcessAutomationAdapter
 
     private static bool HasExitSelfPostAction(AppSettings settings)
     {
-        var root = Path.GetDirectoryName(settings.MaaPath) ?? string.Empty;
+        var root = Path.GetDirectoryName(settings.MaaPath);
+        if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(settings.MaaProfile))
+        {
+            return false;
+        }
+
         var configPath = Path.Combine(root, "config", "gui.new.json");
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(configPath));
-            return document.RootElement.TryGetProperty("Configurations", out var configurations)
+            using var stream = new FileStream(configPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var document = JsonDocument.Parse(stream);
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("Configurations", out var configurations)
+                && configurations.ValueKind == JsonValueKind.Object
                 && configurations.TryGetProperty(settings.MaaProfile, out var profile)
+                && profile.ValueKind == JsonValueKind.Object
                 && profile.TryGetProperty("Gui", out var gui)
+                && gui.ValueKind == JsonValueKind.Object
                 && gui.TryGetProperty("PostActions", out var postActions)
                 && postActions.ValueKind == JsonValueKind.String
                 && postActions.GetString()?
                     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                     .Contains("ExitSelf", StringComparer.OrdinalIgnoreCase) == true;
         }
-        catch (JsonException)
-        {
-            return false;
-        }
-        catch (IOException)
-        {
-            return false;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return false;
-        }
-        catch (InvalidOperationException)
+        catch (Exception exception) when (exception is JsonException or IOException
+            or UnauthorizedAccessException or InvalidOperationException
+            or ArgumentException or NotSupportedException)
         {
             return false;
         }

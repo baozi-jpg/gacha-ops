@@ -26,7 +26,7 @@ public sealed class ToolUpdateStateStore
                 _statePath,
                 FileMode.Open,
                 FileAccess.Read,
-                FileShare.Read,
+                FileShare.Read | FileShare.Delete,
                 bufferSize: 16 * 1024,
                 FileOptions.Asynchronous | FileOptions.SequentialScan);
             var state = await JsonSerializer.DeserializeAsync<ToolUpdatePersistentState>(
@@ -65,22 +65,24 @@ public sealed class ToolUpdateStateStore
         var directory = Path.GetDirectoryName(_statePath)
             ?? throw new InvalidOperationException("工具更新状态路径没有父目录。");
         Directory.CreateDirectory(directory);
-        var temporaryPath = string.Concat(_statePath, ".tmp");
-
-        await using (var stream = new FileStream(
-                         temporaryPath,
-                         FileMode.Create,
-                         FileAccess.Write,
-                         FileShare.None,
-                         bufferSize: 16 * 1024,
-                         FileOptions.Asynchronous))
+        var temporaryPath = $"{_statePath}.{Guid.NewGuid():N}.tmp";
+        try
         {
-            await JsonSerializer.SerializeAsync(stream, state, _options, cancellationToken)
-                .ConfigureAwait(false);
-            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            await using (var stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write,
+                             FileShare.None, bufferSize: 16 * 1024, FileOptions.Asynchronous))
+            {
+                await JsonSerializer.SerializeAsync(stream, state, _options, cancellationToken).ConfigureAwait(false);
+                stream.Flush(flushToDisk: true);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temporaryPath, _statePath, overwrite: true);
         }
-
-        File.Move(temporaryPath, _statePath, overwrite: true);
+        finally
+        {
+            try { File.Delete(temporaryPath); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     private static void Validate(ToolUpdatePersistentState state)

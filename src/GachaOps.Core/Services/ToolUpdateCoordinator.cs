@@ -97,8 +97,10 @@ public sealed class ToolUpdateCoordinator
                 WorkflowRunId = workflowRunId,
                 RunnableTasks = blocked ? [] : planned.Select(task => task.Setting).ToArray(),
                 UpdatedItems = NormalizeActivityItems(completedUpdateItems),
-                Warnings = planned.Where(task => _updateWarnings.ContainsKey(task.ToolId))
-                    .Select(task => _updateWarnings[task.ToolId]).ToArray()
+                Warnings = settings.UpdateToolsBeforeLaunch
+                    ? planned.Where(task => _updateWarnings.ContainsKey(task.ToolId))
+                        .Select(task => _updateWarnings[task.ToolId]).ToArray()
+                    : Array.Empty<ToolPreparationWarning>()
             };
         }
         ToolPreparationResult Cancel()
@@ -110,6 +112,7 @@ public sealed class ToolUpdateCoordinator
                 WorkflowRunId = workflowRunId,
                 Issues = failed.Issues.Concat(cancelled.Issues).ToArray(),
                 HistoryRecords = failed.HistoryRecords.Concat(cancelled.HistoryRecords).ToArray(),
+                UpdatedItems = NormalizeActivityItems(completedUpdateItems),
                 Warnings = cancellationWarnings
             };
         }
@@ -394,13 +397,13 @@ public sealed class ToolUpdateCoordinator
                     var updateCancelled = false;
                     foreach (var attempt in updateAttempts)
                     {
+                        var resultItems = NormalizeActivityItems(attempt.Result.UpdatedItems);
+                        completedUpdateItems.AddRange(attempt.Result.Succeeded && resultItems.Length == 0
+                            ? updateItemsByTool[attempt.Task.ToolId]
+                            : resultItems);
                         if (attempt.Result.Succeeded)
                         {
                             state.PendingUpdates.Remove(attempt.Task.ToolId);
-                            var resultItems = NormalizeActivityItems(attempt.Result.UpdatedItems);
-                            completedUpdateItems.AddRange(resultItems.Length > 0
-                                ? resultItems
-                                : updateItemsByTool[attempt.Task.ToolId]);
                         }
                         else if (attempt.Result.Cancelled)
                         {
@@ -429,7 +432,8 @@ public sealed class ToolUpdateCoordinator
                             {
                                 state.PendingUpdates.Remove(attempt.Task.ToolId);
                                 _updateWarnings[attempt.Task.ToolId] = new ToolPreparationWarning(attempt.Task.ToolId,
-                                    "更新失败，已使用当前版本", attempt.Result.Message);
+                                    resultItems.Length > 0 ? "部分更新已完成，其余更新失败" : "更新失败，已使用当前版本",
+                                    attempt.Result.Message);
                             }
                             else
                             {
@@ -607,29 +611,39 @@ public sealed class ToolUpdateCoordinator
         CancellationToken cancellationToken,
         CancellationToken shutdownCancellationToken)
     {
-        var context = new ToolUpdateExecutionContext(
-            async (processId, processPath, _) =>
+        async Task SavePendingAsync(Func<ToolUpdatePendingState, ToolUpdatePendingState> update)
+        {
+            await stateGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
             {
-                await stateGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                try
+                if (state.PendingUpdates.TryGetValue(attempt.Task.ToolId, out var pending))
                 {
-                    if (state.PendingUpdates.TryGetValue(attempt.Task.ToolId, out var pending))
-                    {
-                        state.PendingUpdates[attempt.Task.ToolId] = pending with
-                        {
-                            ProcessId = processId,
-                            ProcessPath = processPath
-                        };
-                        await _stateStore.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
-                    }
+                    state.PendingUpdates[attempt.Task.ToolId] = update(pending);
+                    await _stateStore.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
                 }
-                finally
-                {
-                    stateGate.Release();
-                }
-            },
+            }
+            finally
+            {
+                stateGate.Release();
+            }
+        }
+
+        var context = new ToolUpdateExecutionContext(
+            (processId, processPath, _) => SavePendingAsync(pending => pending with
+            {
+                ProcessId = processId,
+                ProcessPath = processPath
+            }),
             updateItemsChanged,
-            shutdownCancellationToken);
+            shutdownCancellationToken,
+            (beforeFingerprint, targetVersion, providerData, _) => SavePendingAsync(pending => pending with
+            {
+                BeforeFingerprint = beforeFingerprint,
+                TargetVersion = string.IsNullOrWhiteSpace(targetVersion) ? pending.TargetVersion : targetVersion,
+                ProviderData = providerData ?? pending.ProviderData,
+                ProcessId = null,
+                ProcessPath = null
+            }));
 
         try
         {

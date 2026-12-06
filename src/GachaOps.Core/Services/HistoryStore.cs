@@ -104,7 +104,11 @@ public sealed class HistoryStore
                 cancellationToken).ConfigureAwait(false);
             if (rewriteRequired)
             {
-                await RewriteAsync(retainedRecords, cancellationToken).ConfigureAwait(false);
+                try { await RewriteAsync(retainedRecords, cancellationToken).ConfigureAwait(false); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    // A read can return the retained snapshot even when pruning must wait.
+                }
             }
 
             var orderedRecords = retainedRecords.Order(LatestFirstComparer);
@@ -216,16 +220,16 @@ public sealed class HistoryStore
                 }
 
                 await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+                stream.Flush(flushToDisk: true);
             }
 
             File.Move(temporaryPath, _historyPath, overwrite: true);
         }
         finally
         {
-            if (File.Exists(temporaryPath))
-            {
-                File.Delete(temporaryPath);
-            }
+            try { File.Delete(temporaryPath); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
     }
 

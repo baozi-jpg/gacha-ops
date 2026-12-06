@@ -66,6 +66,7 @@ internal static class QqEmailNotificationTests
         var result = await new NotificationService(emailClient: smtp).SendAsync(Settings,
             RunNotificationKind.Test, "GachaOps · 测试通知", NotificationService.EmailTestBody, channel: NotificationChannel.QqEmail);
         Check(result.Sent && smtp.Connects == 1 && smtp.Authentications == 1 && smtp.Sends == 1, "一次连接认证发送");
+        Check(!smtp.Disposed, "调用方提供的 SMTP 客户端由调用方释放");
         Check(smtp.Host == "smtp.qq.com" && smtp.Port == 465 && smtp.Security == SecureSocketOptions.SslOnConnect,
             "固定 QQ 服务器且强制 TLS");
         Check(smtp.DefaultCertificateValidation, "没有自定义绕过证书检查");
@@ -136,12 +137,22 @@ internal static class QqEmailNotificationTests
             Check(!JsonSerializer.Serialize(result).Contains(Secret), "原始异常不泄漏");
             var root = Path.Combine(Path.GetTempPath(), "GachaOps.Tests", Guid.NewGuid().ToString("N"));
             NotificationService.RecordDelivery(RunNotificationKind.Result, result, root);
+            Check(File.ReadLines(Path.Combine(root, "notifications.jsonl")).Count() == 3,
+                "多个渠道各保留一行通知投递结果");
             foreach (var path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
                 Check(!(await File.ReadAllTextAsync(path)).Contains(Secret), "通知与崩溃日志均脱敏");
             Check(smtp.Connects == 1 && smtp.Sends == 0, "失败不重试");
         }
-        using var slow = new FakeSmtp { Slow = true };
+        using var disconnectFailure = new FakeSmtp { DisconnectFailure = new IOException(Secret) };
         using var client = new HttpClient(new AcceptedHttp());
+        var cleanupSettings = Settings;
+        cleanupSettings.Bark = new() { DeviceKey = "test-key" };
+        var accepted = await new NotificationService(client, disconnectFailure)
+            .SendAsync(cleanupSettings, RunNotificationKind.Result, "测试", "内容");
+        Check(accepted.Sent && accepted.Deliveries is { Count: 2 } && disconnectFailure.Disconnects == 1,
+            "断开异常不应覆盖已获 SMTP 确认的结果或其他渠道");
+
+        using var slow = new FakeSmtp { Slow = true };
         var concurrent = Settings;
         concurrent.Bark = new() { DeviceKey = "test-key" };
         var sending = new NotificationService(client, slow).SendAsync(concurrent, RunNotificationKind.Result, "测试", "内容");
@@ -253,7 +264,22 @@ internal static class QqEmailNotificationTests
 
     private sealed class FakeSmtp : SmtpClient
     {
-        public int Connects, Authentications, Sends, Port;
+        public bool Disposed { get; private set; }
+        protected override void Dispose(bool disposing)
+        {
+            Disposed |= disposing;
+            base.Dispose(disposing);
+        }
+
+        public int Connects, Authentications, Sends, Port, Disconnects;
+        public Exception? DisconnectFailure;
+        public override bool IsConnected => DisconnectFailure is not null && Sends > 0;
+
+        public override void Disconnect(bool quit, CancellationToken cancellationToken = default)
+        {
+            Disconnects++;
+            if (DisconnectFailure is not null) throw DisconnectFailure;
+        }
         public string? Host, Username;
         public bool PasswordMatched, DefaultCertificateValidation, Slow;
         public SecureSocketOptions Security;

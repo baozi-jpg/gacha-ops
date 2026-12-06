@@ -34,15 +34,18 @@ public sealed class ToolUpdateExecutionContext
 {
     private readonly Func<int, string, CancellationToken, Task> _processStarted;
     private readonly Func<IReadOnlyList<string>, CancellationToken, Task> _updateItemsChanged;
+    private readonly Func<ToolVersionFingerprint, string?, string?, CancellationToken, Task>? _pendingStateAdvanced;
 
     internal ToolUpdateExecutionContext(
         Func<int, string, CancellationToken, Task> processStarted,
         Func<IReadOnlyList<string>, CancellationToken, Task> updateItemsChanged,
-        CancellationToken shutdownCancellationToken = default)
+        CancellationToken shutdownCancellationToken = default,
+        Func<ToolVersionFingerprint, string?, string?, CancellationToken, Task>? pendingStateAdvanced = null)
     {
         _processStarted = processStarted;
         _updateItemsChanged = updateItemsChanged;
         ShutdownCancellationToken = shutdownCancellationToken;
+        _pendingStateAdvanced = pendingStateAdvanced;
     }
 
     // Cancelling a run must not abandon an already started external update.
@@ -53,6 +56,14 @@ public sealed class ToolUpdateExecutionContext
         string processPath,
         CancellationToken cancellationToken = default) =>
         _processStarted(processId, processPath, cancellationToken);
+
+    internal Task AdvancePendingStateAsync(
+        ToolVersionFingerprint beforeFingerprint,
+        string? targetVersion,
+        string? providerData,
+        CancellationToken cancellationToken = default) =>
+        _pendingStateAdvanced?.Invoke(beforeFingerprint, targetVersion, providerData, cancellationToken)
+        ?? Task.CompletedTask;
 
     public Task ReportUpdateItemsAsync(
         IReadOnlyList<string> items,

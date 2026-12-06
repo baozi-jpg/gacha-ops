@@ -11,7 +11,8 @@ public sealed class AutomationQueueService
     private ScheduledTask[] _activeScheduledTasks = [];
     private Guid? _activeWorkflowRunId;
     private bool _stopAfterCurrent;
-    private volatile bool _isRunning;
+    private int _pendingStopPublishes;
+    private TaskCompletionSource? _stopPublishesDrained;
 
     public event Action<ToolStatusUpdate>? StatusChanged;
 
@@ -19,7 +20,7 @@ public sealed class AutomationQueueService
 
     public event Action<ToolId, string>? LogReceived;
 
-    public bool IsRunning => _isRunning;
+    public bool IsRunning => _runGate.CurrentCount == 0;
 
     public string? StartupBlockReason { get; private set; }
 
@@ -53,7 +54,6 @@ public sealed class AutomationQueueService
             _activeWorkflowRunId = workflowRunId;
             _stopAfterCurrent = false;
             StartupBlockReason = null;
-            _isRunning = true;
         }
 
         var queueResult = QueueRunResult.NotAllPlannedTasksCompleted;
@@ -88,7 +88,11 @@ public sealed class AutomationQueueService
 
             PublishSkipped(stoppedBeforeChannelsStarted, "已停止所有通道的后续任务");
 
-            cancellationToken.ThrowIfCancellationRequested();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                SkipUnstartedTasks(scheduledTasks, 0, "总控监控已取消");
+                return QueueRunResult.NotAllPlannedTasksCompleted;
+            }
             // Recheck every tool after preparation and the optional startup countdown.
             var runningTools = adaptersById.Values
                 .Where(adapter => adapter.IsProcessRunning(settings))
@@ -125,6 +129,7 @@ public sealed class AutomationQueueService
         }
         finally
         {
+            Task? pendingStopPublishTask = null;
             lock (_startLock)
             {
                 if (_stopAfterCurrent)
@@ -135,10 +140,25 @@ public sealed class AutomationQueueService
                 _activeScheduledTasks = [];
                 _activeWorkflowRunId = null;
                 _stopAfterCurrent = false;
-                _isRunning = false;
+                if (_pendingStopPublishes > 0)
+                {
+                    _stopPublishesDrained ??= new TaskCompletionSource(
+                        TaskCreationOptions.RunContinuationsAsynchronously);
+                    pendingStopPublishTask = _stopPublishesDrained.Task;
+                }
             }
 
-            _runGate.Release();
+            try
+            {
+                if (pendingStopPublishTask is not null)
+                {
+                    await pendingStopPublishTask.ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                _runGate.Release();
+            }
         }
 
         return queueResult;
@@ -148,9 +168,10 @@ public sealed class AutomationQueueService
     {
         ScheduledTask[] skipped;
         var accepted = false;
+        var registeredPublish = false;
         lock (_startLock)
         {
-            if (!_isRunning || _activeWorkflowRunId is null)
+            if (_activeWorkflowRunId is null)
             {
                 return false;
             }
@@ -158,9 +179,34 @@ public sealed class AutomationQueueService
             accepted = !_stopAfterCurrent;
             _stopAfterCurrent = true;
             skipped = MarkUnstartedSkippedLocked(_activeScheduledTasks, 0);
+            if (skipped.Length > 0)
+            {
+                _pendingStopPublishes++;
+                registeredPublish = true;
+            }
         }
 
-        PublishSkipped(skipped, "已停止所有通道的后续任务");
+        if (registeredPublish)
+        {
+            try
+            {
+                PublishSkipped(skipped, "已停止所有通道的后续任务");
+            }
+            finally
+            {
+                TaskCompletionSource? drained = null;
+                lock (_startLock)
+                {
+                    if (--_pendingStopPublishes == 0 && _stopPublishesDrained is not null)
+                    {
+                        drained = _stopPublishesDrained;
+                        _stopPublishesDrained = null;
+                    }
+                }
+
+                drained?.TrySetResult();
+            }
+        }
 
         return accepted;
     }

@@ -488,8 +488,11 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
             .ConfigureAwait(false);
         using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
-        if (!document.RootElement.TryGetProperty("commit", out var commitNode)
+        if (document.RootElement.ValueKind != JsonValueKind.Object
+            || !document.RootElement.TryGetProperty("commit", out var commitNode)
+            || commitNode.ValueKind != JsonValueKind.Object
             || !commitNode.TryGetProperty("sha", out var shaNode)
+            || shaNode.ValueKind != JsonValueKind.String
             || !IsCommitSha(shaNode.GetString()))
         {
             throw new InvalidDataException("MAA 官方资源稳定分支未返回有效 commit。");
@@ -541,8 +544,9 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
 
                 var status = response.StatusCode;
                 response.Dispose();
+                var detail = $"GitHub 返回 HTTP {(int)status}。";
                 throw new HttpRequestException(
-                    $"GitHub 返回 HTTP {(int)status}。",
+                    IsRetryableStatus(status) ? detail : $"访问 MAA 官方资源失败：{detail}",
                     null,
                     status);
             }
@@ -560,8 +564,8 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
                     break;
                 }
             }
-            catch (Exception exception) when (exception is HttpRequestException or IOException
-                                               or TaskCanceledException)
+            catch (Exception exception) when (exception is IOException
+                                               || (exception is HttpRequestException http && IsRetryableStatus(http.StatusCode)))
             {
                 lastError = exception;
                 if (attempt == 2)
@@ -575,6 +579,9 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
             $"访问 MAA 官方资源失败（已尝试 2 次）：{lastError?.Message}",
             lastError);
     }
+
+    private static bool IsRetryableStatus(System.Net.HttpStatusCode? status) =>
+        status is null || (int)status is >= 500 or 408 or 429;
 
     private async Task DownloadArchiveAsync(
         string commit,
@@ -634,8 +641,15 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
                     break;
                 }
             }
-            catch (Exception exception) when (exception is HttpRequestException or IOException
-                                               or TaskCanceledException)
+            catch (HttpRequestException exception) when (!IsRetryableStatus(exception.StatusCode))
+            {
+                DeleteFileIfExists(archivePath);
+                throw new HttpRequestException(
+                    $"下载 MAA 官方资源归档失败：{exception.Message}",
+                    exception,
+                    exception.StatusCode);
+            }
+            catch (Exception exception) when (exception is IOException or HttpRequestException)
             {
                 lastError = exception;
                 DeleteFileIfExists(archivePath);
@@ -661,8 +675,9 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         CreateDirectorySafe(payloadRoot);
         var manifest = new Dictionary<string, ResourceManifestEntry>(PathComparer);
         string? archiveRoot = null;
-        long totalLength = 0;
+        long declaredTotalLength = 0;
         var entryCount = 0;
+        var buffer = new byte[128 * 1024];
 
         using var archive = ZipFile.OpenRead(archivePath);
         foreach (var entry in archive.Entries)
@@ -699,8 +714,8 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
                 throw new InvalidDataException($"MAA 资源文件大小异常：{relativePath}");
             }
 
-            totalLength = checked(totalLength + entry.Length);
-            if (totalLength > MaximumArchiveTotalLength)
+            declaredTotalLength = checked(declaredTotalLength + entry.Length);
+            if (declaredTotalLength > MaximumArchiveTotalLength)
             {
                 throw new InvalidDataException("MAA 官方资源归档解压后大小超过安全上限。");
             }
@@ -714,27 +729,12 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
             var parent = Path.GetDirectoryName(payloadPath)
                 ?? throw new InvalidDataException($"MAA 资源路径缺少父目录：{relativePath}");
             CreateDirectorySafe(parent);
-            await using (var source = entry.Open())
-            await using (var destination = new FileStream(
-                             payloadPath,
-                             FileMode.CreateNew,
-                             FileAccess.Write,
-                             FileShare.None,
-                             bufferSize: 128 * 1024,
-                             FileOptions.Asynchronous | FileOptions.SequentialScan))
-            {
-                await source.CopyToAsync(destination, cancellationToken).ConfigureAwait(false);
-                await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            var (sha256, length) = await ComputeFileHashAsync(payloadPath, cancellationToken)
+            await using var source = entry.Open();
+            await using var destination = new FileStream(payloadPath, FileMode.CreateNew, FileAccess.Write,
+                FileShare.None, buffer.Length, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            var sha256 = await CopyArchiveEntryAsync(source, destination, entry.Length, buffer, cancellationToken)
                 .ConfigureAwait(false);
-            if (length != entry.Length)
-            {
-                throw new InvalidDataException($"MAA 资源文件解压长度不匹配：{relativePath}");
-            }
-
-            manifest.Add(relativePath, new ResourceManifestEntry(relativePath, sha256, length));
+            manifest.Add(relativePath, new ResourceManifestEntry(relativePath, sha256, entry.Length));
         }
 
         foreach (var required in RequiredResourceFiles)
@@ -756,6 +756,24 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         var ordered = manifest.Values.OrderBy(item => item.RelativePath, PathComparer).ToArray();
         var manifestSha256 = ComputeManifestHash(plan.Commit, plan.TargetVersion, ordered);
         return new ArchivePackage(payloadRoot, ordered, manifestSha256);
+    }
+
+    internal static async Task<string> CopyArchiveEntryAsync(Stream source, Stream destination, long expectedLength,
+        byte[] buffer, CancellationToken cancellationToken)
+    {
+        // Each entry's declared length has already passed the individual and cumulative limits.
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var remaining = expectedLength;
+        int read;
+        while ((read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+        {
+            if (read > remaining) throw new InvalidDataException("MAA 资源文件超过声明的解压长度。");
+            await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+            hash.AppendData(buffer, 0, read);
+            remaining -= read;
+        }
+        if (remaining != 0) throw new InvalidDataException("MAA 资源文件解压长度不匹配。");
+        return Convert.ToHexString(hash.GetHashAndReset());
     }
 
     private static async Task<IReadOnlyList<ResourceManifestEntry>> FindChangedResourceFilesAsync(
@@ -949,6 +967,7 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
             foreach (var entry in snapshot.Entries)
             {
                 var destinationPath = CombineUnderRoot(layout.ResourceRoot, entry.RelativePath);
+                DeleteFileIfExists(string.Concat(destinationPath, $".gachaops-{transaction.TransactionId}.tmp"));
                 if (entry.Existed)
                 {
                     var backupPath = CombineUnderRoot(backupFilesRoot, entry.RelativePath);
@@ -1162,7 +1181,7 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         MaaResourceTransaction transaction)
     {
         if (transaction.SchemaVersion != CurrentSchemaVersion
-            || string.IsNullOrWhiteSpace(transaction.TransactionId)
+            || !Guid.TryParseExact(transaction.TransactionId, "N", out _) || transaction.TransactionId.Length != 32
             || !string.Equals(transaction.InstallationRoot, layout.InstallationRoot, PathComparison)
             || !string.Equals(transaction.InstallationKey, layout.InstallationKey, StringComparison.Ordinal)
             || !IsCommitSha(transaction.TargetCommit)
@@ -1359,8 +1378,7 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         var directory = Path.GetDirectoryName(path)
             ?? throw new InvalidOperationException("JSON 状态路径没有父目录。");
         CreateDirectorySafe(directory);
-        var temporaryPath = string.Concat(path, ".tmp");
-        DeleteFileIfExists(temporaryPath);
+        var temporaryPath = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
             await using (var stream = new FileStream(
@@ -1554,7 +1572,9 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
     private static ResourceVersion ReadResourceVersion(string json, string source)
     {
         using var document = JsonDocument.Parse(json);
-        if (!document.RootElement.TryGetProperty("last_updated", out var updatedNode)
+        if (document.RootElement.ValueKind != JsonValueKind.Object
+            || !document.RootElement.TryGetProperty("last_updated", out var updatedNode)
+            || updatedNode.ValueKind != JsonValueKind.String
             || string.IsNullOrWhiteSpace(updatedNode.GetString()))
         {
             throw new InvalidDataException($"{source} 缺少 last_updated。");

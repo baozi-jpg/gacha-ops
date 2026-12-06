@@ -645,7 +645,17 @@
                         <Button DockPanel.Dock="Right" Content="刷新记录" Width="100"
                                 Click="RefreshHistoryButton_Click" Style="{StaticResource SecondaryButton}" />
                         <Button DockPanel.Dock="Right" Content="选中轮次详情" Margin="0,0,8,0"
-                                Click="HistoryRunDetailsButton_Click" Style="{StaticResource SecondaryButton}" />
+                                Click="HistoryRunDetailsButton_Click">
+                            <Button.Style>
+                                <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding SelectedItem, ElementName=HistoryGrid}" Value="{x:Null}">
+                                            <Setter Property="IsEnabled" Value="False" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Button.Style>
+                        </Button>
                         <Button x:Name="LastRunDetailsButton" DockPanel.Dock="Right" Content="本轮详情" Margin="0,0,8,0"
                                 IsEnabled="False" Click="LastRunDetailsButton_Click" Style="{StaticResource SecondaryButton}" />
 
@@ -706,7 +716,8 @@
                                             <DataTemplate>
                                                 <Grid Margin="4,3" VerticalAlignment="Center">
                                                     <TextBlock x:Name="Summary" Text="{Binding Message}" TextWrapping="Wrap" />
-                                                    <Expander x:Name="Details" Header="{Binding Message}" Visibility="Collapsed">
+                                                    <Expander x:Name="Details" Header="{Binding Message}" Visibility="Collapsed"
+                                                              IsExpanded="{Binding IsDetailsExpanded, Mode=TwoWay}">
                                                         <ScrollViewer MaxHeight="240" Margin="0,6,0,0"
                                                                       VerticalScrollBarVisibility="Auto"
                                                                       HorizontalScrollBarVisibility="Disabled">

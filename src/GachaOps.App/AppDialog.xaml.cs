@@ -32,13 +32,13 @@ public partial class AppDialog : Window
     }
 
     internal static bool? ShowModal(Window? owner, string title, string? message, AppDialogKind kind,
-        string? confirmAction = null)
+        string? confirmAction = null, string cancelAction = "关闭")
     {
         var dialog = new AppDialog(title, message, kind);
         if (confirmAction is not null)
         {
             dialog.ConfirmButton.Content = confirmAction;
-            dialog.CancelButton.Content = "关闭";
+            dialog.CancelButton.Content = cancelAction;
             dialog.CancelButton.Visibility = Visibility.Visible;
             dialog.ConfirmButton.IsDefault = false;
             dialog.Loaded += (_, _) => dialog.CancelButton.Focus();

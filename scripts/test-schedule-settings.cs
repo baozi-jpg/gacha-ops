@@ -58,23 +58,25 @@ internal static class ScheduleSettingsTests
     {
         var root = Directory.CreateTempSubdirectory("GachaOpsScheduleSettings-").FullName;
         var store = new SettingsStore(root);
-        var temporaryPath = store.SettingsPath + ".tmp";
         var crashPath = Path.Combine(root, "crashes", "crash.jsonl");
         try
         {
-            await CheckEditsAsync(root, store, temporaryPath);
+            await CheckEditsAsync(root, store);
         }
         finally
         {
             File.Delete(store.SettingsPath);
-            File.Delete(temporaryPath);
             if (File.Exists(crashPath)) File.Delete(crashPath);
         }
     }
 
-    private static async Task CheckEditsAsync(string root, SettingsStore store, string temporaryPath)
+    private static async Task CheckEditsAsync(string root, SettingsStore store)
     {
-        var saved = new AppSettings { DailySchedules = [new("08:00"), new("12:00"), new("18:00", false)] };
+        var saved = new AppSettings
+        {
+            DailySchedules = [new("08:00"), new("12:00"), new("18:00", false)],
+            Qq = new() { AppId = "fixture" }
+        };
         await store.SaveAsync(saved);
         TaskCompletionSource? pendingSave = null;
         FileStream? failOnlyNextWrite = null;
@@ -122,6 +124,22 @@ internal static class ScheduleSettingsTests
         var disabledMiddle = new[] { new DailySchedule("08:00"), new DailySchedule("12:00", false), new DailySchedule("18:00", false) };
         SetTime("07", "30");
 
+        bool showedSafeConfirmation = false;
+        var dismissDialog = window.Dispatcher.InvokeAsync(() =>
+        {
+            var dialog = Application.Current.Windows.OfType<AppDialog>().Single();
+            var cancel = (Button)dialog.FindName("CancelButton");
+            var remove = (Button)dialog.FindName("ConfirmButton");
+            showedSafeConfirmation = cancel.IsVisible && cancel.IsCancel && Equals(cancel.Content, "取消")
+                && Equals(remove.Content, "移除") && !remove.IsDefault;
+            dialog.DialogResult = false;
+        }, DispatcherPriority.ApplicationIdle);
+        Click(Control<Button>("QqRemoveChannelButton"));
+        await dismissDialog;
+        Check(showedSafeConfirmation && writes == 0 && (await store.LoadAsync()).Settings.Qq?.AppId == "fixture",
+            "取消移除渠道后不保存且渠道仍存在");
+        Console.WriteLine("PASS: cancelling channel removal preserves the saved channel");
+
         await CheckFailedWriteAsync(() => Click(add), initial);
         var middle = Row<CheckBox>("12:00");
         await CheckFailedWriteAsync(() => Toggle(middle, false), initial);
@@ -134,9 +152,17 @@ internal static class ScheduleSettingsTests
         Check(!launch.IsChecked.GetValueOrDefault(), "定时总开关写入失败后仍为关闭");
         Console.WriteLine("PASS: failed add, enable, disable, remove and master toggle keep the saved settings");
 
+        using (File.Open(store.SettingsPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Toggle(retryPreference, true);
+            await WaitForAsync(() => retryPreference.IsEnabled);
+            Check(retryPreference.IsChecked == false && !(await store.LoadAsync()).Settings.AutoRerunFailedTasks,
+                "普通开关写入失败后界面与磁盘一致");
+        }
+
         // Delay the first write while a second schedule click and an ordinary save arrive.
         var writesBeforeConcurrency = writes;
-        using (var fileLock = new FileStream(temporaryPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        using (var fileLock = File.Open(store.SettingsPath, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
             failOnlyNextWrite = fileLock;
             pendingSave = new TaskCompletionSource();
@@ -219,7 +245,7 @@ internal static class ScheduleSettingsTests
         }
         async Task CheckFailedWriteAsync(Action edit, DailySchedule[] expected)
         {
-            using var fileLock = new FileStream(temporaryPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            using var fileLock = File.Open(store.SettingsPath, FileMode.Open, FileAccess.Read, FileShare.Read);
             var writesBefore = writes;
             edit();
             await WaitForAsync(() => panel.IsEnabled);

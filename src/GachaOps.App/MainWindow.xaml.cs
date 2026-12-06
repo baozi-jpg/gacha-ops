@@ -20,6 +20,7 @@ public partial class MainWindow : Window
 {
     private readonly Func<AppSettings, CancellationToken, Task> _saveSettings;
     private readonly Func<AppSettings, ScheduledTaskRegistration.SynchronizationResult> _synchronizeScheduledTasks;
+    private readonly string _dataRoot;
     private readonly HistoryStore _historyStore;
     private readonly CrashLogStore _crashLogStore;
     private readonly NotificationService _notifications = new();
@@ -99,6 +100,7 @@ public partial class MainWindow : Window
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _saveSettings = saveSettings;
         _synchronizeScheduledTasks = synchronizeScheduledTasks;
+        _dataRoot = dataRoot;
         _historyStore = new(dataRoot);
         _crashLogStore = new(dataRoot);
         _betterGiProfilesPath = settings.BetterGiPath.Trim();
@@ -108,9 +110,9 @@ public partial class MainWindow : Window
         var preparation = new ToolUpdateCoordinator(
         [
             new BetterGiUpdateProvider(),
-            new MaaUpdateProvider(),
+            new MaaUpdateProvider(appDataRoot: dataRoot),
             new MaaEndUpdateProvider()
-        ]);
+        ], new ToolUpdateStateStore(dataRoot));
 
         var runHistory = new WorkflowRunHistory(_historyStore, _crashLogStore,
             ShowSavedHistoryRecordAsync, ShowHistorySaveFailureAsync);
@@ -175,6 +177,7 @@ public partial class MainWindow : Window
             UpdateTabIndicator(animate: false);
             var profileRefresh = RunWithSettingsAutoSaveSuppressed(RefreshProfiles);
             var historyRefreshSucceeded = await RefreshHistoryAsync();
+            if (_isClosing) return;
             if (historyRefreshSucceeded && profileRefresh.Error is not null)
             {
                 SetFooter(profileRefresh.Error, RunStatePresentation.ToneWarningColor);
@@ -194,9 +197,10 @@ public partial class MainWindow : Window
         }
         catch (Exception exception)
         {
+            _crashLogStore.TryWrite("Initialization", exception);
+            if (_isClosing || _isClosePending) return;
             RestoreWindowForInteraction();
             SetFooter("初始化失败", RunStatePresentation.ToneErrorColor);
-            _crashLogStore.TryWrite("Initialization", exception);
             AppDialog.ShowModal(this, "初始化失败", "请重新打开 GachaOps。", AppDialogKind.Error);
         }
     }
@@ -290,7 +294,10 @@ public partial class MainWindow : Window
     {
         if (IsLoaded)
         {
-            Dispatcher.BeginInvoke(() => AnimateTechnicalLog(expanded: true), DispatcherPriority.Loaded);
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (!_isClosing && TechnicalLogExpander.IsExpanded) AnimateTechnicalLog(expanded: true);
+            }, DispatcherPriority.Loaded);
         }
     }
 
@@ -387,8 +394,7 @@ public partial class MainWindow : Window
             _workflowSaveTimer.Stop();
             _durationTimer.Stop();
             _appCancellation.Cancel();
-            _appCancellation.Dispose();
-            _settingsSaveGate.Dispose();
+            // In-flight UI continuations may still observe cancellation or release the gate.
             return;
         }
 
@@ -560,9 +566,10 @@ public partial class MainWindow : Window
 
     private async void SettingsToggle_Click(object sender, RoutedEventArgs e)
     {
-        if (CanAutoSaveSettings())
+        if (CanAutoSaveSettings() && sender is CheckBox toggle)
         {
-            if (sender is CheckBox { IsChecked: true })
+            var requested = toggle.IsChecked == true;
+            if (requested)
             {
                 Func<(int Count, string? Error)>? refresh = sender == UseBetterGiCheckBox ? RefreshBetterGiProfiles
                     : sender == UseMaaCheckBox ? RefreshMaaProfiles
@@ -577,7 +584,12 @@ public partial class MainWindow : Window
                     }
                 }
             }
-            await SaveSettingsFromControlsAsync();
+            toggle.IsEnabled = false;
+            try
+            {
+                if (await SaveSettingsFromControlsAsync() is null) ApplySavedToggles(toggle);
+            }
+            finally { toggle.IsEnabled = true; }
         }
     }
 
@@ -618,10 +630,11 @@ public partial class MainWindow : Window
         (bool? Enabled, List<DailySchedule>? Rows)? scheduleChange = null)
     {
         _workflowSaveTimer.Stop();
-        await _settingsSaveGate.WaitAsync(_appCancellation.Token);
+        await _settingsSaveGate.WaitAsync();
         AppSettings settings;
         try
         {
+            if (_isClosing) return null;
             // Read the controls and saved settings after earlier saves have finished.
             var profileError = RunWithSettingsAutoSaveSuppressed(RefreshChangedProfilePaths);
             if (profileError is not null)
@@ -662,6 +675,10 @@ public partial class MainWindow : Window
                     QqBindingStatus.Text = string.Empty;
             }
         }
+        catch (OperationCanceledException) when (_appCancellation.IsCancellationRequested)
+        {
+            return null;
+        }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             if (channelChange is { } failedChange)
@@ -672,7 +689,7 @@ public partial class MainWindow : Window
         finally
         {
             _settingsSaveGate.Release();
-            if (_workflowRevision > _savedWorkflowRevision && !_allowClose && !_isClosing)
+            if (_workflowRevision > _savedWorkflowRevision && !_isClosePending && !_isClosing)
             {
                 _workflowSaveTimer.Stop();
                 _workflowSaveTimer.Start();
@@ -851,33 +868,35 @@ public partial class MainWindow : Window
 
     private async Task<bool> PersistWorkflowAsync()
     {
-        var targetRevision = _workflowRevision;
-        var saved = false;
-        await _settingsSaveGate.WaitAsync(_appCancellation.Token);
+        await _settingsSaveGate.WaitAsync();
         try
         {
-            _settings.WorkflowTasks = _workflow.CreateSnapshot().ToList();
-            await _saveSettings(_settings, _appCancellation.Token);
+            if (_isClosing || _isClosePending) return false;
+            var targetRevision = _workflowRevision;
+            var snapshot = _settings.WithWorkflowTasks(_workflow.CreateSnapshot().ToList());
+            await _saveSettings(snapshot, _appCancellation.Token);
+            _settings = snapshot;
             _savedWorkflowRevision = targetRevision;
-            saved = true;
+            if (_workflowRevision > targetRevision && !_isClosing && !_isClosePending)
+                _workflowSaveTimer.Start();
             return true;
+        }
+        catch (OperationCanceledException) when (_appCancellation.IsCancellationRequested)
+        {
+            return false;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             SetFooter("工作流自动保存失败", RunStatePresentation.ToneErrorColor);
             _crashLogStore.TryWrite("WorkflowSettings", exception);
-            AppDialog.ShowModal(this, "工作流保存失败", "请检查文件访问权限。", AppDialogKind.Error);
-            return false;
         }
         finally
         {
             _settingsSaveGate.Release();
-            if (saved && _workflowRevision > _savedWorkflowRevision && !_allowClose)
-            {
-                _workflowSaveTimer.Stop();
-                _workflowSaveTimer.Start();
-            }
         }
+        if (!_isClosing && !_isClosePending)
+            AppDialog.ShowModal(this, "工作流保存失败", "请检查文件访问权限。", AppDialogKind.Error);
+        return false;
     }
 
     private void ValidateButton_Click(object sender, RoutedEventArgs e)
@@ -900,27 +919,37 @@ public partial class MainWindow : Window
             lines.Any(line => line.StartsWith('✗')) ? AppDialogKind.Warning : AppDialogKind.Information);
     }
 
+    private void ApplySavedToggles(CheckBox? changed = null)
+    {
+        Set(UseBetterGiCheckBox, _settings.WorkflowTasks!.Any(task => task.ToolId == ToolId.BetterGi));
+        Set(UseMaaCheckBox, _settings.WorkflowTasks!.Any(task => task.ToolId == ToolId.Maa));
+        Set(UseMaaEndCheckBox, _settings.WorkflowTasks!.Any(task => task.ToolId == ToolId.MaaEnd));
+        Set(MinimizeOnStartupCheckBox, _settings.MinimizeOnStartup);
+        Set(RunWorkflowOnStartupCheckBox, _settings.RunWorkflowOnStartup);
+        Set(AutoRerunFailedTasksCheckBox, _settings.AutoRerunFailedTasks);
+        Set(ExitAfterWorkflowCompletesCheckBox, _settings.ExitAfterWorkflowCompletes);
+        Set(UpdateToolsBeforeLaunchCheckBox, _settings.UpdateToolsBeforeLaunch);
+        Set(NotificationsEnabledCheckBox, _settings.NotificationsEnabled);
+        Set(NotifyBeforeScheduledRunCheckBox, _settings.NotifyBeforeScheduledRun);
+        Set(NotifyRunStartedCheckBox, _settings.NotifyRunStarted);
+        Set(NotifyRunResultCheckBox, _settings.NotifyRunResult);
+
+        void Set(CheckBox control, bool value)
+        {
+            if (changed is null || control == changed) control.IsChecked = value;
+        }
+    }
+
     private void ApplySettingsToControls()
     {
-        UseBetterGiCheckBox.IsChecked = _settings.WorkflowTasks!.Any(task => task.ToolId == ToolId.BetterGi);
-        UseMaaCheckBox.IsChecked = _settings.WorkflowTasks!.Any(task => task.ToolId == ToolId.Maa);
-        UseMaaEndCheckBox.IsChecked = _settings.WorkflowTasks!.Any(task => task.ToolId == ToolId.MaaEnd);
+        ApplySavedToggles();
         BetterGiPathTextBox.Text = _settings.BetterGiPath;
         MaaPathTextBox.Text = _settings.MaaPath;
         MaaEndPathTextBox.Text = _settings.MaaEndPath;
         BetterGiModeComboBox.SelectedIndex = _settings.BetterGiMode == "ScriptGroups" ? 1 : 0;
-        BetterGiProfileComboBox.Text = _settings.BetterGiProfile;
-        MaaProfileComboBox.Text = _settings.MaaProfile;
-        MaaEndInstanceComboBox.Text = _settings.MaaEndInstance;
-        MinimizeOnStartupCheckBox.IsChecked = _settings.MinimizeOnStartup;
-        RunWorkflowOnStartupCheckBox.IsChecked = _settings.RunWorkflowOnStartup;
-        AutoRerunFailedTasksCheckBox.IsChecked = _settings.AutoRerunFailedTasks;
-        ExitAfterWorkflowCompletesCheckBox.IsChecked = _settings.ExitAfterWorkflowCompletes;
-        UpdateToolsBeforeLaunchCheckBox.IsChecked = _settings.UpdateToolsBeforeLaunch;
-        NotificationsEnabledCheckBox.IsChecked = _settings.NotificationsEnabled;
-        NotifyBeforeScheduledRunCheckBox.IsChecked = _settings.NotifyBeforeScheduledRun;
-        NotifyRunStartedCheckBox.IsChecked = _settings.NotifyRunStarted;
-        NotifyRunResultCheckBox.IsChecked = _settings.NotifyRunResult;
+        SetSavedProfile(BetterGiProfileComboBox, _settings.BetterGiProfile);
+        SetSavedProfile(MaaProfileComboBox, _settings.MaaProfile);
+        SetSavedProfile(MaaEndInstanceComboBox, _settings.MaaEndInstance);
         LoadNotificationChannels();
         NoLogTimeoutTextBox.Text = _settings.NoLogTimeoutMinutes.ToString();
         HardTimeoutTextBox.Text = _settings.HardTimeoutMinutes.ToString();
@@ -928,9 +957,11 @@ public partial class MainWindow : Window
         RefreshWorkflowChannelLists();
     }
 
-    private void RefreshProfilesButton_Click(object sender, RoutedEventArgs e)
+    private async void RefreshProfilesButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!CanAutoSaveSettings()) return;
         var result = RunWithSettingsAutoSaveSuppressed(RefreshProfiles);
+        if (await SaveSettingsFromControlsAsync() is null) return;
         if (result.Error is not null)
         {
             SetFooter(result.Error, RunStatePresentation.ToneErrorColor);
@@ -1060,6 +1091,14 @@ public partial class MainWindow : Window
         return (values.Count, null);
     }
 
+    private static void SetSavedProfile(ComboBox comboBox, string profile)
+    {
+        // Keep the saved choice visible until discovery succeeds for this installation.
+        var hasProfile = !string.IsNullOrEmpty(profile);
+        comboBox.ItemsSource = hasProfile ? new[] { profile } : Array.Empty<string>();
+        comboBox.SelectedItem = hasProfile ? profile : null;
+    }
+
     private static void RefreshCombo(ComboBox comboBox, IReadOnlyList<string> values)
     {
         var selected = comboBox.Text;
@@ -1077,12 +1116,12 @@ public partial class MainWindow : Window
 
     private async void BrowseButton_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: string tag })
+        if (!CanAutoSaveSettings() || sender is not Button { Tag: string tag })
         {
             return;
         }
         var dialog = new OpenFileDialog { Filter = "Windows 程序 (*.exe)|*.exe", CheckFileExists = true };
-        if (dialog.ShowDialog(this) != true)
+        if (dialog.ShowDialog(this) != true || !CanAutoSaveSettings())
         {
             return;
         }
@@ -1466,7 +1505,7 @@ public partial class MainWindow : Window
 
     private async void TestNotificationButton_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button button || !Enum.TryParse<NotificationChannel>(button.Tag as string, out var channel)) return;
+        if (!CanAutoSaveSettings() || sender is not Button button || !Enum.TryParse<NotificationChannel>(button.Tag as string, out var channel)) return;
         if (channel == NotificationChannel.Qq && _qqBindingCancellation is not null) return;
         button.IsEnabled = false;
         try
@@ -1482,12 +1521,13 @@ public partial class MainWindow : Window
                     _ => name
                 },
                 _appCancellation.Token, channel);
-            NotificationService.RecordDelivery(RunNotificationKind.Test, result, DataRoot);
-            if (!_isClosing)
+            NotificationService.RecordDelivery(RunNotificationKind.Test, result, _dataRoot);
+            if (!_isClosing && !_isClosePending)
                 AppDialog.ShowModal(this, "测试通知", result.Sent ? (channel == NotificationChannel.QqEmail
                     ? "邮件服务器已接收，请检查收件箱" : $"{name} 服务已接收，请检查手机。")
                     : result.Error ?? result.SkippedReason ?? "请先启用通知。", result.Sent ? AppDialogKind.Information : AppDialogKind.Warning);
         }
+        catch (OperationCanceledException) when (_appCancellation.IsCancellationRequested) { }
         finally { button.IsEnabled = channel != NotificationChannel.Qq || _qqBindingCancellation is null; }
     }
 
@@ -1635,7 +1675,8 @@ public partial class MainWindow : Window
         if (!CanAutoSaveSettings() || !NotificationSettingsPanel.IsEnabled || sender is not Button button) return;
         if (!Enum.TryParse<NotificationChannel>(button.Tag as string, out var channel)) return;
         if (AppDialog.ShowModal(this, "移除渠道", $"移除 {NotificationChannelName(channel)} 渠道及其保存的凭据？",
-            AppDialogKind.Warning) != true) return;
+            AppDialogKind.Warning, confirmAction: "移除", cancelAction: "取消") != true) return;
+        if (!CanAutoSaveSettings() || !NotificationSettingsPanel.IsEnabled) return;
         if (channel == NotificationChannel.Qq)
             _qqBindingCancellation?.Cancel();
         await SaveNotificationChannelEditAsync(channel, NotificationChannelEdit.Remove);
@@ -1664,7 +1705,8 @@ public partial class MainWindow : Window
             : [row.Record];
         var details = string.Join(Environment.NewLine + Environment.NewLine, records.Select(record =>
             $"{record.ToolName} · {RunStatePresentation.StateName(record.State)} · {RunStatePresentation.FormatDuration(record.Duration)}{Environment.NewLine}"
-            + $"工作流 ID：{record.WorkflowRunId}{Environment.NewLine}记录 ID：{record.Id}{Environment.NewLine}"
+            + (record.WorkflowRunId is { } runId ? $"工作流 ID：{runId}{Environment.NewLine}" : string.Empty)
+            + $"记录 ID：{record.Id}{Environment.NewLine}"
             + (record.ParentWorkflowRunId is { } parent ? $"补做来源：{parent}{Environment.NewLine}" : string.Empty)
             + record.Message + Environment.NewLine
             + (record.ExitDetails is { } exitDetails ? exitDetails + Environment.NewLine : string.Empty)
@@ -2065,6 +2107,7 @@ public partial class MainWindow : Window
         Brush StateDot,
         Brush StateForeground)
     {
+        public bool IsDetailsExpanded { get; set; }
         public bool HasDetails => !string.Equals(Message, Record.Message, StringComparison.Ordinal);
 
         public static HistoryRow From(RunRecord record) => new(

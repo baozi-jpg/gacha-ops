@@ -9,7 +9,7 @@ public sealed class WorkflowRunHistory(
     Func<Task>? onSaveFailed = null)
 {
     private readonly object _gate = new();
-    private readonly List<Task<bool>> _writes = [];
+    private Task<bool> _lastWrite = Task.FromResult(true);
     private readonly List<RunRecord> _records = [];
     private Guid? _parentWorkflowRunId;
 
@@ -17,7 +17,7 @@ public sealed class WorkflowRunHistory(
     {
         lock (_gate)
         {
-            _writes.Clear();
+            _lastWrite = Task.FromResult(true);
             _records.Clear();
             _parentWorkflowRunId = parentWorkflowRunId;
         }
@@ -30,8 +30,13 @@ public sealed class WorkflowRunHistory(
             if (_parentWorkflowRunId is { } parent)
                 record = record with { ParentWorkflowRunId = parent };
 
-            _writes.Add(PersistAsync(record));
             _records.Add(record);
+            var previous = _lastWrite;
+            _lastWrite = Task.Run(async () =>
+            {
+                var previousSaved = await previous.ConfigureAwait(false);
+                return await PersistAsync(record).ConfigureAwait(false) && previousSaved;
+            });
         }
     }
 
@@ -43,16 +48,12 @@ public sealed class WorkflowRunHistory(
         }
     }
 
-    public async Task<bool> WaitForWritesAsync()
+    public Task<bool> WaitForWritesAsync()
     {
-        Task<bool>[] writes;
         lock (_gate)
         {
-            writes = _writes.ToArray();
+            return _lastWrite;
         }
-
-        var results = await Task.WhenAll(writes).ConfigureAwait(false);
-        return results.All(result => result);
     }
 
     public async Task WaitForShutdownAsync(Task? activeWorkflow)
@@ -79,9 +80,6 @@ public sealed class WorkflowRunHistory(
         {
             // Monitoring cancellation must leave final cancellation and skipped records intact.
             await historyStore.AppendAsync(record).ConfigureAwait(false);
-            if (onRecordSaved is not null)
-                await onRecordSaved(record).ConfigureAwait(false);
-            return true;
         }
         catch (OperationCanceledException)
         {
@@ -91,8 +89,37 @@ public sealed class WorkflowRunHistory(
         {
             crashLogStore.TryWrite("History", exception);
             if (onSaveFailed is not null)
-                await onSaveFailed().ConfigureAwait(false);
+            {
+                try
+                {
+                    await onSaveFailed().ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception callbackException)
+                {
+                    crashLogStore.TryWrite("HistoryCallback", callbackException);
+                }
+            }
             return false;
         }
+
+        if (onRecordSaved is not null)
+        {
+            try
+            {
+                await onRecordSaved(record).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception callbackException)
+            {
+                crashLogStore.TryWrite("HistoryCallback", callbackException);
+            }
+        }
+
+        return true;
     }
 }

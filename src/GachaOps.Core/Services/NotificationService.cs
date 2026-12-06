@@ -142,29 +142,34 @@ public sealed class NotificationService(HttpClient? client = null, MailKit.Net.S
     public static void RecordDelivery(RunNotificationKind kind, NotificationDeliveryResult result,
         string? root = null, string? scheduledTime = null)
     {
-        if (result.Deliveries is { } deliveries)
-        {
-            foreach (var delivery in deliveries) RecordDelivery(kind, delivery, root, scheduledTime);
-            return;
-        }
+        var deliveries = GetLeafDeliveries(result).ToArray();
+        if (deliveries.Length == 0) return;
         root ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GachaOps");
+        var crashLog = new CrashLogStore(root);
         try
         {
             Directory.CreateDirectory(root);
             // Never persist the address, payload, or raw exception. Accepted does not mean delivered to the phone.
-            File.AppendAllText(Path.Combine(root, "notifications.jsonl"), JsonSerializer.Serialize(new
+            var lines = deliveries.Select(delivery => JsonSerializer.Serialize(new
             {
-                At = DateTimeOffset.Now, Kind = kind.ToString(), ScheduledTime = scheduledTime, Channel = result.Channel?.ToString(),
-                Outcome = result.Sent ? "服务已接收" : result.Error is not null ? "发送失败" : "未发送",
-                Reason = result.Error ?? result.SkippedReason
-            }) + Environment.NewLine);
+                At = DateTimeOffset.Now, Kind = kind.ToString(), ScheduledTime = scheduledTime, Channel = delivery.Channel?.ToString(),
+                Outcome = delivery.Sent ? "服务已接收" : delivery.Error is not null ? "发送失败" : "未发送",
+                Reason = delivery.Error ?? delivery.SkippedReason
+            }));
+            DiagnosticJournal.Append(Path.Combine(root, "notifications.jsonl"),
+                string.Join(Environment.NewLine, lines) + Environment.NewLine);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            new CrashLogStore(root).TryWrite("NotificationLog", new IOException("通知结果记录失败"));
+            crashLog.TryWrite("NotificationLog", new IOException("通知结果记录失败"));
         }
-        if (result.Error is { } error)
-            new CrashLogStore(root).TryWrite($"{result.Channel}Notification", new InvalidOperationException(error));
+
+        foreach (var delivery in deliveries)
+            if (delivery.Error is { } error)
+                crashLog.TryWrite($"{delivery.Channel}Notification", new InvalidOperationException(error));
+
+        static IEnumerable<NotificationDeliveryResult> GetLeafDeliveries(NotificationDeliveryResult item) =>
+            item.Deliveries is { } nested ? nested.SelectMany(GetLeafDeliveries) : [item];
     }
 
     public static BarkNotificationSettings MigrateBarkAddress(string address)

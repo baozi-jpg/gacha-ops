@@ -13,7 +13,7 @@ public static class ScheduledRunReport
         var planned = WorkflowTaskPlan.CreateEnabledSnapshot(settings.WorkflowTasks ?? []);
         var records = planned.Select(task => new RunRecord
         {
-            ToolId = task.ToolId, ToolName = ToolCatalog.Get(task.ToolId).Name, Channel = task.Channel,
+            ToolId = task.ToolId, ToolName = ToolCatalog.Get(task.ToolId).DisplayName, Channel = task.Channel,
             WorkflowRunId = id, TaskExecutionId = Guid.NewGuid(), StartedAt = now, EndedAt = now,
             State = RunState.Skipped, Message = $"定时 {request.Time}：{reason}"
         }).ToArray();

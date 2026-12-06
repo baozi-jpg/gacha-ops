@@ -30,9 +30,12 @@ public sealed class MaaEndUpdateProvider : ToolUpdateProviderBase
 
     protected override string ReadVersion(AppSettings settings)
     {
-        var interfacePath = GetInterfacePath(settings);
-        using var document = JsonDocument.Parse(File.ReadAllText(interfacePath));
-        if (!document.RootElement.TryGetProperty("version", out var version)
+        var interfacePath = GetInterfacePath(Path.GetDirectoryName(settings.MaaEndPath));
+        using var stream = new FileStream(interfacePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var document = JsonDocument.Parse(stream);
+        if (document.RootElement.ValueKind != JsonValueKind.Object
+            || !document.RootElement.TryGetProperty("version", out var version)
+            || version.ValueKind != JsonValueKind.String
             || string.IsNullOrWhiteSpace(version.GetString()))
         {
             throw new InvalidDataException("MaaEnd interface.json 缺少版本号。");
@@ -42,7 +45,7 @@ public sealed class MaaEndUpdateProvider : ToolUpdateProviderBase
     }
 
     protected override IReadOnlyList<string> GetFingerprintPaths(AppSettings settings) =>
-        [settings.MaaEndPath, GetInterfacePath(settings)];
+        [settings.MaaEndPath, GetInterfacePath(Path.GetDirectoryName(settings.MaaEndPath))];
 
     protected override void RequestNormalProcessClose(Process process)
     {
@@ -85,7 +88,14 @@ public sealed class MaaEndUpdateProvider : ToolUpdateProviderBase
 
     protected override void ValidateAdditional(AppSettings settings, ICollection<string> issues)
     {
-        var interfacePath = GetInterfacePath(settings);
+        var root = Path.GetDirectoryName(settings.MaaEndPath);
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            issues.Add("无法确定 MaaEnd 安装目录，请重新选择程序文件。");
+            return;
+        }
+
+        var interfacePath = GetInterfacePath(root);
         if (!File.Exists(interfacePath))
         {
             issues.Add($"找不到 MaaEnd 接口文件：{interfacePath}");
@@ -94,8 +104,11 @@ public sealed class MaaEndUpdateProvider : ToolUpdateProviderBase
 
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(interfacePath));
-            if (!document.RootElement.TryGetProperty("github", out var github)
+            using var stream = new FileStream(interfacePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var document = JsonDocument.Parse(stream);
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("github", out var github)
+                || github.ValueKind != JsonValueKind.String
                 || !string.Equals(
                     github.GetString()?.TrimEnd('/'),
                     "https://github.com/MaaEnd/MaaEnd",
@@ -112,8 +125,11 @@ public sealed class MaaEndUpdateProvider : ToolUpdateProviderBase
         {
             issues.Add($"MaaEnd interface.json 读取失败：{exception.Message}");
         }
+        catch (UnauthorizedAccessException exception)
+        {
+            issues.Add($"MaaEnd interface.json 无法访问：{exception.Message}");
+        }
 
-        var root = Path.GetDirectoryName(settings.MaaEndPath) ?? string.Empty;
         var configPath = Path.Combine(root, "config", "mxu-MaaEnd.json");
         if (!File.Exists(configPath))
         {
@@ -123,8 +139,11 @@ public sealed class MaaEndUpdateProvider : ToolUpdateProviderBase
 
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(configPath));
-            if (document.RootElement.TryGetProperty("settings", out var settingsNode))
+            using var stream = new FileStream(configPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var document = JsonDocument.Parse(stream);
+            if (document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("settings", out var settingsNode)
+                && settingsNode.ValueKind == JsonValueKind.Object)
             {
                 if (settingsNode.TryGetProperty("autoRunOnLaunch", out var autoRun)
                     && autoRun.ValueKind == JsonValueKind.True)
@@ -141,6 +160,10 @@ public sealed class MaaEndUpdateProvider : ToolUpdateProviderBase
         catch (IOException exception)
         {
             issues.Add($"MaaEnd 启动设置读取失败：{exception.Message}");
+        }
+        catch (UnauthorizedAccessException exception)
+        {
+            issues.Add($"MaaEnd 启动设置无法访问：{exception.Message}");
         }
     }
 
@@ -171,9 +194,8 @@ public sealed class MaaEndUpdateProvider : ToolUpdateProviderBase
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool PostMessage(nint window, uint message, nint wParam, nint lParam);
 
-    private static string GetInterfacePath(AppSettings settings)
-    {
-        var root = Path.GetDirectoryName(settings.MaaEndPath) ?? string.Empty;
-        return Path.Combine(root, "interface.json");
-    }
+    private static string GetInterfacePath(string? root) =>
+        string.IsNullOrWhiteSpace(root)
+            ? throw new InvalidDataException("无法确定 MaaEnd 安装目录，请重新选择程序文件。")
+            : Path.Combine(root, "interface.json");
 }

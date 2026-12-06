@@ -24,12 +24,12 @@ public sealed class SettingsStore
 
     public string SettingsPath => _settingsPath;
 
-    public async Task<SettingsLoadResult> LoadAsync(CancellationToken cancellationToken = default)
+    public async Task<SettingsLoadResult> LoadAsync(CancellationToken cancellationToken = default, bool recoverCorrupt = true)
     {
         try
         {
             AppSettings? settings;
-            await using (var stream = File.OpenRead(_settingsPath))
+            await using (var stream = new FileStream(_settingsPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
             {
                 settings = await JsonSerializer.DeserializeAsync<AppSettings>(stream, _options, cancellationToken)
                     .ConfigureAwait(false);
@@ -37,6 +37,7 @@ public sealed class SettingsStore
 
             if (settings is null || !HasValidStructure(settings))
             {
+                if (!recoverCorrupt) throw new JsonException("设置文件结构无效。");
                 return RecoverFromCorruptSettings();
             }
 
@@ -55,7 +56,7 @@ public sealed class SettingsStore
         {
             return new SettingsLoadResult(CreateDefaultSettings(), RecoveredFromCorruptSettings: false);
         }
-        catch (JsonException)
+        catch (JsonException) when (recoverCorrupt)
         {
             return RecoverFromCorruptSettings();
         }
@@ -71,15 +72,23 @@ public sealed class SettingsStore
         var directory = Path.GetDirectoryName(_settingsPath)
             ?? throw new InvalidOperationException("设置路径没有父目录。");
         Directory.CreateDirectory(directory);
-        var temporaryPath = string.Concat(_settingsPath, ".tmp");
-
-        await using (var stream = new FileStream(temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        var temporaryPath = $"{_settingsPath}.{Guid.NewGuid():N}.tmp";
+        try
         {
-            await JsonSerializer.SerializeAsync(stream, settings, _options, cancellationToken).ConfigureAwait(false);
-            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            await using (var stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                await JsonSerializer.SerializeAsync(stream, settings, _options, cancellationToken).ConfigureAwait(false);
+                stream.Flush(flushToDisk: true);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temporaryPath, _settingsPath, overwrite: true);
         }
-
-        File.Move(temporaryPath, _settingsPath, overwrite: true);
+        finally
+        {
+            try { File.Delete(temporaryPath); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     internal static JsonSerializerOptions CreateJsonOptions()

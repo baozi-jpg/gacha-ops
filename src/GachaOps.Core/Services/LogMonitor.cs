@@ -26,25 +26,43 @@ public sealed class LogMonitor
     {
         var offsets = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         var fileStates = new Dictionary<string, LogCheckpoint.FileState>(StringComparer.OrdinalIgnoreCase);
+        var unreadableExistingFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in EnumerateLogFiles(source, out _))
         {
+            long? knownLength = null;
             try
             {
-                var offset = new FileInfo(file).Length;
-                offsets[file] = offset;
-
+                knownLength = new FileInfo(file).Length;
                 using var stream = OpenLogFile(file);
-                offset = stream.Length;
+                var offset = stream.Length;
+                var fileState = CaptureFileState(stream, offset);
                 offsets[file] = offset;
-                fileStates[file] = CaptureFileState(stream, offset);
+                fileStates[file] = fileState;
             }
-            catch (IOException)
+            catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
             {
-                // The writer may rotate the file while the snapshot is taken.
+                // The file disappeared while the snapshot was taken; do not record a stale offset.
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // Preserve the baseline of an existing unreadable/locked file so later scans
+                // never re-read pre-launch log evidence from byte 0.
+                if (knownLength is { } length)
+                {
+                    offsets[file] = length;
+                }
+                else
+                {
+                    unreadableExistingFiles.Add(file);
+                }
             }
         }
 
-        return new LogCheckpoint(offsets) { FileStates = fileStates };
+        return new LogCheckpoint(offsets)
+        {
+            FileStates = fileStates,
+            UnreadableExistingFiles = unreadableExistingFiles
+        };
     }
 
     public async Task<RunResult> MonitorAsync(
@@ -92,6 +110,10 @@ public sealed class LogMonitor
         var fileStates = new Dictionary<string, LogCheckpoint.FileState>(
             checkpoint.FileStates,
             StringComparer.OrdinalIgnoreCase);
+        var unreadableExistingFiles = new HashSet<string>(
+            checkpoint.UnreadableExistingFiles,
+            StringComparer.OrdinalIgnoreCase);
+        var pendingRotatedCarryBackups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var recentExcerpt = new Queue<LogExcerptEntry>();
         var evidenceExcerpt = new Queue<LogExcerptEntry>();
         var criticalExcerpt = new Queue<LogExcerptEntry>();
@@ -104,7 +126,14 @@ public sealed class LogMonitor
         var internalErrorObserved = false;
         var blockingFailureObserved = false;
         var logReadFailed = false;
-        var lastActivity = startedAt;
+        var monitorStartTimestamp = Stopwatch.GetTimestamp();
+        var initialElapsed = DateTimeOffset.Now - startedAt;
+        if (initialElapsed < TimeSpan.Zero)
+        {
+            initialElapsed = TimeSpan.Zero;
+        }
+        var lastActivityTimestamp = monitorStartTimestamp;
+        var lastActivityInitialElapsed = initialElapsed;
         long nextLogLineSequence = 0;
 
         void ProcessLine(string line)
@@ -144,13 +173,16 @@ public sealed class LogMonitor
                 carries,
                 decodeStates,
                 fileStates,
+                unreadableExistingFiles,
+                pendingRotatedCarryBackups,
                 cancellationToken,
                 ProcessLine);
             cancellationToken.ThrowIfCancellationRequested();
             logReadFailed = scan.ReadFailed;
             if (scan.BytesRead > 0)
             {
-                lastActivity = DateTimeOffset.Now;
+                lastActivityTimestamp = Stopwatch.GetTimestamp();
+                lastActivityInitialElapsed = TimeSpan.Zero;
             }
 
             if (blockingFailureObserved)
@@ -170,6 +202,8 @@ public sealed class LogMonitor
                     carries,
                     decodeStates,
                     fileStates,
+                    unreadableExistingFiles,
+                    pendingRotatedCarryBackups,
                     cancellationToken,
                     ProcessLine,
                     flushCarries: true);
@@ -212,16 +246,28 @@ public sealed class LogMonitor
             if (completionEvidenceObserved
                 && completionFinalizationPolicy == CompletionFinalizationPolicy.CompleteOnEvidence)
             {
-                return CreateCompletedResult(getExitCode(), CompletionMessage());
+                var exitCode = getExitCode();
+                if (exitCode is not null and not 0)
+                {
+                    return new RunResult(
+                        RunState.Failed,
+                        $"程序异常退出（退出码 {exitCode}）。",
+                        exitCode,
+                        CreateExcerpt());
+                }
+
+                return CreateCompletedResult(exitCode, CompletionMessage());
             }
 
-            var now = DateTimeOffset.Now;
-            if (now - startedAt >= hardTimeout)
+            var nowTimestamp = Stopwatch.GetTimestamp();
+            var elapsedSinceStart = initialElapsed + Stopwatch.GetElapsedTime(monitorStartTimestamp, nowTimestamp);
+            if (elapsedSinceStart >= hardTimeout)
             {
                 return new RunResult(RunState.TimedOut, $"运行超过 {hardTimeout.TotalMinutes:0} 分钟。", getExitCode(), CreateExcerpt());
             }
 
-            if (now - lastActivity >= noLogTimeout)
+            var elapsedSinceActivity = lastActivityInitialElapsed + Stopwatch.GetElapsedTime(lastActivityTimestamp, nowTimestamp);
+            if (elapsedSinceActivity >= noLogTimeout)
             {
                 return new RunResult(
                     RunState.TimedOut,
@@ -303,12 +349,15 @@ public sealed class LogMonitor
         IDictionary<string, string> carries,
         IDictionary<string, Utf8FileDecodeState> decodeStates,
         IDictionary<string, LogCheckpoint.FileState> fileStates,
+        HashSet<string> unreadableExistingFiles,
+        IDictionary<string, string> pendingRotatedCarryBackups,
         CancellationToken cancellationToken,
         Action<string> processLine,
         bool flushCarries = false)
     {
         long totalBytes = 0;
-        var files = EnumerateLogFiles(source, out var readFailed);
+        var files = EnumerateLogFiles(source, out var enumerationFailed);
+        var readFailed = enumerationFailed;
         var activeFiles = files.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var byteBuffer = new byte[ReadBufferCharacters];
         var characterBuffer = new char[ReadBufferCharacters];
@@ -319,66 +368,144 @@ public sealed class LogMonitor
             try
             {
                 using var stream = OpenLogFile(file);
+                if (unreadableExistingFiles.Contains(file))
+                {
+                    var baselineOffset = stream.Length;
+                    var baselineState = CaptureFileState(stream, baselineOffset);
+                    offsets[file] = baselineOffset;
+                    fileStates[file] = baselineState;
+                    unreadableExistingFiles.Remove(file);
+                    continue;
+                }
+
                 var inheritedCarry = string.Empty;
                 Utf8FileDecodeState? inheritedDecodeState = null;
                 LogCheckpoint.FileState? inheritedFileState = null;
                 var inheritedFromRotatedSource = false;
+                string? rotatedSourcePath = null;
+                string? previousCarryBackupPath = null;
+                string? consumedCarryBackupPath = null;
                 long offset;
                 if (source.FollowRotatedFiles
                     && !offsets.ContainsKey(file)
-                    && TryGetRotatedSourcePath(file, out var rotatedSourcePath))
+                    && TryGetRotatedSourcePath(file, out var candidateRotatedSourcePath))
                 {
-                    inheritedFromRotatedSource = true;
-                    offset = offsets.TryGetValue(rotatedSourcePath, out var sourceOffset) ? sourceOffset : 0;
-                    if (carries.TryGetValue(rotatedSourcePath, out var sourceCarry))
+                    if (unreadableExistingFiles.Contains(candidateRotatedSourcePath))
                     {
-                        inheritedCarry = sourceCarry;
-                    }
-                    if (decodeStates.TryGetValue(rotatedSourcePath, out var sourceDecodeState))
-                    {
-                        inheritedDecodeState = sourceDecodeState;
-                    }
-                    if (fileStates.TryGetValue(rotatedSourcePath, out var sourceFileState))
-                    {
-                        inheritedFileState = sourceFileState;
+                        var baselineOffset = stream.Length;
+                        var baselineState = CaptureFileState(stream, baselineOffset);
+                        offsets[file] = baselineOffset;
+                        fileStates[file] = baselineState;
+                        continue;
                     }
 
-                    // The active path now points to a new file. Preserve its zero offset even if it
-                    // appears after this scan, while the backup inherits the consumed prefix.
-                    offsets[rotatedSourcePath] = 0;
-                    carries.Remove(rotatedSourcePath);
-                    decodeStates.Remove(rotatedSourcePath);
-                    fileStates.Remove(rotatedSourcePath);
+                    if (offsets.TryGetValue(candidateRotatedSourcePath, out var sourceOffset))
+                    {
+                        fileStates.TryGetValue(candidateRotatedSourcePath, out var sourceFileState);
+                        if (sourceFileState is not null && stream.Length >= sourceOffset
+                            && IsContinuous(stream, sourceOffset, sourceFileState, compareIdentity: false))
+                        {
+                            inheritedFromRotatedSource = true;
+                            rotatedSourcePath = candidateRotatedSourcePath;
+                            offset = sourceOffset;
+                            inheritedFileState = sourceFileState;
+                            if (pendingRotatedCarryBackups.TryGetValue(candidateRotatedSourcePath, out var priorBackup))
+                            {
+                                previousCarryBackupPath = priorBackup;
+                                if (carries.TryGetValue(priorBackup, out var priorCarry))
+                                {
+                                    inheritedCarry = priorCarry;
+                                }
+                                if (decodeStates.TryGetValue(priorBackup, out var priorDecodeState))
+                                {
+                                    inheritedDecodeState = priorDecodeState;
+                                }
+                            }
+                            else
+                            {
+                                if (carries.TryGetValue(candidateRotatedSourcePath, out var sourceCarry))
+                                {
+                                    inheritedCarry = sourceCarry;
+                                }
+                                if (decodeStates.TryGetValue(candidateRotatedSourcePath, out var sourceDecodeState))
+                                {
+                                    inheritedDecodeState = sourceDecodeState;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            // A non-continuous backup cannot be proven free of pre-launch evidence,
+                            // and must neither import pre-launch lines nor reset the active log cursor.
+                            var baselineOffset = stream.Length;
+                            var baselineState = CaptureFileState(stream, baselineOffset);
+                            offsets[file] = baselineOffset;
+                            fileStates[file] = baselineState;
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        offset = 0;
+                    }
                 }
                 else
                 {
                     offset = offsets.TryGetValue(file, out var knownOffset) ? knownOffset : 0;
-                    if (carries.TryGetValue(file, out var carry))
+                    fileStates.TryGetValue(file, out inheritedFileState);
+                    if (inheritedFileState is null && stream.Length < offset)
                     {
-                        inheritedCarry = carry;
+                        // A length-only checkpoint cannot prove continuity across a truncation.
+                        var baselineOffset = stream.Length;
+                        var baselineState = CaptureFileState(stream, baselineOffset);
+                        offsets[file] = baselineOffset;
+                        fileStates[file] = baselineState;
+                        continue;
                     }
-                    if (fileStates.TryGetValue(file, out var fileState))
-                    {
-                        inheritedFileState = fileState;
-                    }
-                }
 
-                if (stream.Length < offset || !IsContinuous(
-                        stream, offset, inheritedFileState, compareIdentity: !inheritedFromRotatedSource))
-                {
-                    offset = 0;
-                    inheritedCarry = string.Empty;
-                    inheritedDecodeState = null;
-                    carries.Remove(file);
-                    decodeStates.Remove(file);
-                    fileStates.Remove(file);
+                    if (stream.Length < offset
+                        || !IsContinuous(stream, offset, inheritedFileState, compareIdentity: true))
+                    {
+                        // Active file was truncated or replaced; leave any pending rotated carry
+                        // with the backup file and start fresh from byte 0.
+                        pendingRotatedCarryBackups.Remove(file);
+                        offset = 0;
+                        inheritedCarry = string.Empty;
+                        inheritedDecodeState = null;
+                        carries.Remove(file);
+                        decodeStates.Remove(file);
+                        fileStates.Remove(file);
+                    }
+                    else if (pendingRotatedCarryBackups.TryGetValue(file, out var sourceBackupPath))
+                    {
+                        // Active file has not been truncated after a continuous copy-backup:
+                        // hand over the backup's partial line / UTF-8 decoder state so subsequent
+                        // writes to the active file complete without losing or duplicating prefixes.
+                        consumedCarryBackupPath = sourceBackupPath;
+                        if (carries.TryGetValue(sourceBackupPath, out var backupCarry))
+                        {
+                            inheritedCarry = backupCarry;
+                        }
+                        if (decodeStates.TryGetValue(sourceBackupPath, out var backupDecodeState))
+                        {
+                            inheritedDecodeState = backupDecodeState;
+                        }
+                    }
+                    else
+                    {
+                        if (carries.TryGetValue(file, out var carry))
+                        {
+                            inheritedCarry = carry;
+                        }
+                        if (decodeStates.TryGetValue(file, out var knownDecodeState))
+                        {
+                            inheritedDecodeState = knownDecodeState;
+                        }
+                    }
                 }
 
                 var decodeState = inheritedDecodeState
-                    ?? (decodeStates.TryGetValue(file, out var knownDecodeState)
-                        ? knownDecodeState
-                        : new Utf8FileDecodeState(stripLeadingBom: offset == 0));
-                decodeStates[file] = decodeState;
+                    ?? new Utf8FileDecodeState(stripLeadingBom: offset == 0);
                 stream.Seek(offset, SeekOrigin.Begin);
                 var builder = new StringBuilder(inheritedCarry);
                 while (true)
@@ -415,36 +542,44 @@ public sealed class LogMonitor
                 }
 
                 var newOffset = stream.Position;
+                if (consumedCarryBackupPath is not null && newOffset == offset && !flushCarries)
+                {
+                    continue;
+                }
+
+                var newFileState = CaptureFileState(stream, newOffset);
                 offsets[file] = newOffset;
-                fileStates[file] = CaptureFileState(stream, newOffset);
+                fileStates[file] = newFileState;
+                decodeStates[file] = decodeState;
+                carries[file] = builder.ToString();
                 totalBytes += Math.Max(0, newOffset - offset);
 
-                if (flushCarries)
+                if (consumedCarryBackupPath is not null)
                 {
-                    decodeState.Decoder.Convert(
-                        Array.Empty<byte>(),
-                        0,
-                        0,
-                        characterBuffer,
-                        0,
-                        characterBuffer.Length,
-                        flush: true,
-                        out _,
-                        out var charactersUsed,
-                        out _);
-                    AppendDecodedCharacters(
-                        characterBuffer,
-                        charactersUsed,
-                        decodeState,
-                        builder,
-                        processLine);
-                    EmitLine(builder, processLine, retainOverlap: false);
-
-                    carries[file] = string.Empty;
+                    pendingRotatedCarryBackups.Remove(file);
+                    carries[consumedCarryBackupPath] = string.Empty;
+                    decodeStates.Remove(consumedCarryBackupPath);
                 }
-                else
+
+                if (inheritedFromRotatedSource && rotatedSourcePath is not null)
                 {
-                    carries[file] = builder.ToString();
+                    if (previousCarryBackupPath is not null)
+                    {
+                        carries[previousCarryBackupPath] = string.Empty;
+                        decodeStates.Remove(previousCarryBackupPath);
+                    }
+
+                    // Advance the active log cursor to the backup's consumed end while keeping its file identity.
+                    // If the active file has not been truncated yet, it stays continuous and takes over any
+                    // partial line / UTF-8 decoder state on its next check; once truncated or replaced, it resets to 0.
+                    offsets[rotatedSourcePath] = newOffset;
+                    fileStates[rotatedSourcePath] = new LogCheckpoint.FileState(
+                        newOffset,
+                        inheritedFileState?.Identity,
+                        newFileState.ContinuityWindow);
+                    carries.Remove(rotatedSourcePath);
+                    decodeStates.Remove(rotatedSourcePath);
+                    pendingRotatedCarryBackups[rotatedSourcePath] = file;
                 }
             }
             catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
@@ -461,8 +596,9 @@ public sealed class LogMonitor
             }
         }
 
-        foreach (var file in carries.Keys.Where(file => !activeFiles.Contains(file)
-                     && (flushCarries || !source.FollowRotatedFiles)).ToArray())
+        // Flush after scanning all files so the active file can first complete a backup's tail.
+        foreach (var file in carries.Keys.Where(file => flushCarries
+                     || (!source.FollowRotatedFiles && !enumerationFailed && !activeFiles.Contains(file))).ToArray())
         {
             var builder = new StringBuilder(carries[file]);
             if (decodeStates.TryGetValue(file, out var decodeState))
@@ -476,8 +612,9 @@ public sealed class LogMonitor
             carries[file] = string.Empty;
         }
 
-        if (!source.FollowRotatedFiles)
+        if (!source.FollowRotatedFiles && !enumerationFailed)
         {
+            unreadableExistingFiles.RemoveWhere(file => !activeFiles.Contains(file));
             RemoveMissingFiles(offsets, activeFiles);
             RemoveMissingFiles(carries, activeFiles);
             RemoveMissingFiles(decodeStates, activeFiles);

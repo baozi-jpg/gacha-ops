@@ -33,7 +33,7 @@ public partial class App : Application
         {
             try
             {
-                var reminderSettings = (await new SettingsStore().LoadAsync()).Settings;
+                var reminderSettings = (await new SettingsStore().LoadAsync(recoverCorrupt: false)).Settings;
                 var reason = ScheduledLaunch.Validate(reminderSettings, request, DateTimeOffset.Now, TimeZoneInfo.Local, out var date);
                 NotificationDeliveryResult delivery;
                 if (reason is not null)
@@ -67,12 +67,12 @@ public partial class App : Application
                     _crashLogStore.TryWrite("ScheduledForward", new InvalidOperationException("定时请求转交未获确认，请检查已有实例；不会重试"));
                     try
                     {
-                        var settings = (await new SettingsStore().LoadAsync()).Settings;
+                        var settings = (await new SettingsStore().LoadAsync(recoverCorrupt: false)).Settings;
                         var delivery = await new NotificationService().SendAsync(settings, RunNotificationKind.Result,
                             "GachaOps · 定时状态未确认", $"{request.Time}：请求未获确认");
                         NotificationService.RecordDelivery(RunNotificationKind.Result, delivery, scheduledTime: request.Time);
                     }
-                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
                     { _crashLogStore.TryWrite("ScheduledForward", exception); }
                 }
             }
@@ -81,11 +81,10 @@ public partial class App : Application
             return;
         }
 
-        _crashLogStore.TryPrune();
-        base.OnStartup(e);
-
         try
         {
+            _crashLogStore.TryPrune();
+            base.OnStartup(e);
             var loadResult = new SettingsStore().LoadAsync().GetAwaiter().GetResult();
             var settings = loadResult.Settings;
             // Capture before Show/Activate; our own window must not manufacture permission.
@@ -100,11 +99,12 @@ public partial class App : Application
 
             mainWindow.Show();
             ShutdownMode = ShutdownMode.OnMainWindowClose;
-            _pipeListener = ScheduledInstancePipe.ListenAsync(PipeName,
-                incoming => Dispatcher.BeginInvoke(() =>
-                {
+            _pipeListener = ScheduledInstancePipe.ListenAsync(PipeName, incoming => Dispatcher.BeginInvoke(() =>
+            {
+                if (!_pipeCancellation.IsCancellationRequested)
                     _ = mainWindow.HandleScheduledRequestAsync(incoming, ScheduledDesktopGuard.Check());
-                }), _pipeCancellation.Token);
+            }, DispatcherPriority.Background), _pipeCancellation.Token,
+                error => _crashLogStore.TryWrite("ScheduledListener", error));
             if (loadResult.RecoveredFromCorruptSettings)
             {
                 AppDialog.ShowModal(
@@ -116,6 +116,7 @@ public partial class App : Application
         }
         catch (Exception exception)
         {
+            _pipeCancellation.Cancel();
             _crashLogStore.TryWrite("Startup", exception);
             AppDialog.ShowModal(null, "GachaOps 启动失败", "请查看诊断日志。", AppDialogKind.Error);
             Shutdown();

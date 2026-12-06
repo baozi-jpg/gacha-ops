@@ -66,6 +66,13 @@ public sealed class AppSettings
     [JsonIgnore]
     public TimeSpan HardTimeout => TimeSpan.FromMinutes(Math.Clamp(HardTimeoutMinutes, 5, 720));
 
+    public AppSettings WithWorkflowTasks(List<WorkflowTaskSetting> tasks)
+    {
+        var snapshot = (AppSettings)MemberwiseClone();
+        snapshot.WorkflowTasks = tasks;
+        return snapshot;
+    }
+
     internal AppSettings CreateRunSnapshot(AppSettings? originalToolSettings)
     {
         var snapshot = (AppSettings)MemberwiseClone();
@@ -101,7 +108,8 @@ public sealed class AppSettings
                 Topic = ntfy.Topic?.Trim() ?? string.Empty, AccessToken = ntfy.AccessToken?.Trim() ?? string.Empty };
         if (QqEmail is { } email)
             QqEmail = email with { SenderAddress = email.SenderAddress?.Trim() ?? string.Empty,
-                RecipientAddress = email.RecipientAddress?.Trim() ?? string.Empty };
+                RecipientAddress = email.RecipientAddress?.Trim() ?? string.Empty,
+                AuthorizationCode = email.AuthorizationCode?.Trim() ?? string.Empty };
         if (Qq is { } qq)
             Qq = qq with { AppId = qq.AppId?.Trim() ?? string.Empty,
                 UserOpenId = qq.UserOpenId?.Trim() ?? string.Empty, AppSecret = qq.AppSecret?.Trim() ?? string.Empty };
