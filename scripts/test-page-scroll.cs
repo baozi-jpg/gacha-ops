@@ -7,8 +7,10 @@
 #:project ../src/GachaOps.App/GachaOps.App.csproj
 
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -48,6 +50,7 @@ internal static class PageScrollTests
             Width = 1140,
             Height = 650
         });
+        CheckWorkflowTaskIcons(host, dispatcher, root);
         host.RootVisual = content;
 
         var tabs = (TabControl)window.FindName("MainTabControl");
@@ -180,12 +183,90 @@ internal static class PageScrollTests
         }
     }
 
-    private static T? Find<T>(DependencyObject root) where T : DependencyObject
+    private static void CheckWorkflowTaskIcons(HwndSource host, Dispatcher dispatcher, string root)
     {
-        if (root is T match) return match;
+        var betterGiExe = Path.Combine(root, "BetterGI.exe");
+        var maaExe = Path.Combine(root, "MAA.exe");
+        Directory.CreateDirectory(root);
+        try
+        {
+            File.Copy(Path.Combine(Environment.SystemDirectory, "notepad.exe"), betterGiExe);
+            File.Copy(Path.Combine(Environment.SystemDirectory, "cmd.exe"), maaExe);
+            for (var round = 1; round <= 3; round++)
+            {
+                ToolIconLoader.Invalidate(betterGiExe);
+                ToolIconLoader.Invalidate(maaExe);
+                var settings = new AppSettings
+                {
+                    BetterGiPath = betterGiExe,
+                    MaaPath = maaExe,
+                    MaaEndPath = string.Empty,
+                    WorkflowTasks =
+                    [
+                        new() { ToolId = ToolId.BetterGi, Channel = 1 },
+                        new() { ToolId = ToolId.Maa, Channel = 2 },
+                        new() { ToolId = ToolId.MaaEnd, Channel = 1 }
+                    ]
+                };
+                var window = new MainWindow(settings, root, (_, _) => Task.CompletedTask,
+                    _ => throw new InvalidOperationException());
+                var content = (Grid)window.Content;
+                window.Content = null;
+                host.RootVisual = content;
+
+                var channel1 = (ListBox)window.FindName("WorkflowChannel1ListBox");
+                var channel2 = (ListBox)window.FindName("WorkflowChannel2ListBox");
+                var betterGi = channel1.Items.OfType<WorkflowTaskRow>().Single(row => row.ToolId == ToolId.BetterGi);
+                var maa = channel2.Items.OfType<WorkflowTaskRow>().Single(row => row.ToolId == ToolId.Maa);
+                var maaEnd = channel1.Items.OfType<WorkflowTaskRow>().Single(row => row.ToolId == ToolId.MaaEnd);
+                var timer = Stopwatch.StartNew();
+                while ((betterGi.Icon is null || maa.Icon is null) && timer.Elapsed < TimeSpan.FromSeconds(5))
+                {
+                    dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+                    Thread.Sleep(10);
+                }
+                dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+                content.UpdateLayout();
+
+                Check(betterGi.Icon is { IsFrozen: true }, $"Round {round}: BetterGI did not load a frozen executable icon.");
+                Check(maa.Icon is { IsFrozen: true }, $"Round {round}: MAA did not load a frozen executable icon.");
+                Check(maaEnd.Icon is null && maaEnd.FallbackGlyph == "末", $"Round {round}: MaaEnd should use its fallback glyph.");
+                CheckIconCard(channel1, betterGi, round, hasIcon: true);
+                CheckIconCard(channel2, maa, round, hasIcon: true);
+                CheckIconCard(channel1, maaEnd, round, hasIcon: false);
+            }
+        }
+        finally
+        {
+            host.RootVisual = null;
+            File.Delete(betterGiExe);
+            File.Delete(maaExe);
+            Directory.Delete(root);
+        }
+
+        Console.WriteLine("PASS: workflow task cards load real executable icons asynchronously");
+    }
+
+    private static void CheckIconCard(ListBox channel, WorkflowTaskRow row, int round, bool hasIcon)
+    {
+        var scenario = $"Round {round}, {row.ToolId}";
+        var card = channel.ItemContainerGenerator.ContainerFromItem(row)
+            ?? throw new InvalidOperationException(scenario + " card was not realized.");
+        var image = Find<Image>(card);
+        var glyph = Find<TextBlock>(card, text => text.Text == row.FallbackGlyph);
+        Check(image is not null && ReferenceEquals(image.Source, row.Icon)
+            && image.Visibility == (hasIcon ? Visibility.Visible : Visibility.Collapsed),
+            scenario + " card has an incorrect image source or visibility.");
+        Check(glyph?.Visibility == (hasIcon ? Visibility.Collapsed : Visibility.Visible),
+            scenario + " card has incorrect fallback glyph visibility.");
+    }
+
+    private static T? Find<T>(DependencyObject root, Func<T, bool>? matches = null) where T : DependencyObject
+    {
+        if (root is T match && (matches is null || matches(match))) return match;
         for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
         {
-            if (Find<T>(VisualTreeHelper.GetChild(root, index)) is { } child) return child;
+            if (Find(VisualTreeHelper.GetChild(root, index), matches) is { } child) return child;
         }
         return null;
     }

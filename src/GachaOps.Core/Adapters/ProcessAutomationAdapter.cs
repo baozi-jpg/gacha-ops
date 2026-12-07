@@ -38,11 +38,8 @@ public abstract class ProcessAutomationAdapter : IAutomationAdapter
 
     public bool IsProcessRunning(AppSettings settings)
     {
-        var configuredName = Path.GetFileNameWithoutExtension(GetExecutablePath(settings));
-        var defaultName = Path.GetFileNameWithoutExtension(ToolCatalog.Get(Id).Name);
-        return IsProcessAlreadyRunning(configuredName)
-            || (!string.Equals(configuredName, defaultName, StringComparison.OrdinalIgnoreCase)
-                && IsProcessAlreadyRunning(defaultName));
+        var configuredName = Path.GetFileName(GetExecutablePath(settings));
+        return ProcessSnapshot.IsAnyProcessNameRunning(configuredName, ToolCatalog.Get(Id).Name);
     }
 
     public bool CanContinueAfterUnstartedFailure(AppSettings settings)
@@ -126,46 +123,5 @@ public abstract class ProcessAutomationAdapter : IAutomationAdapter
 
     protected virtual void ValidateAdditional(AppSettings settings, ICollection<string> issues)
     {
-    }
-
-    private static bool IsProcessAlreadyRunning(string? processName)
-    {
-        if (string.IsNullOrWhiteSpace(processName))
-        {
-            return false;
-        }
-
-        var processes = Process.GetProcessesByName(processName);
-        try
-        {
-            foreach (var process in processes)
-            {
-                try
-                {
-                    if (!process.HasExited)
-                    {
-                        return true;
-                    }
-                }
-                catch (InvalidOperationException)
-                {
-                    // The process exited during the check.
-                }
-                catch (System.ComponentModel.Win32Exception)
-                {
-                    // Conservatively treat an inaccessible matching process as still running.
-                    return true;
-                }
-            }
-
-            return false;
-        }
-        finally
-        {
-            foreach (var process in processes)
-            {
-                process.Dispose();
-            }
-        }
     }
 }

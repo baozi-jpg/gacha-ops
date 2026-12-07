@@ -4,7 +4,14 @@ public sealed record LogSource(
     string DirectoryPath,
     string SearchPattern,
     bool IncludeSubdirectories = false,
-    bool FollowRotatedFiles = false);
+    bool FollowRotatedFiles = false)
+{
+    internal string? GetSingleFilePath() =>
+        !IncludeSubdirectories && !FollowRotatedFiles && !string.IsNullOrEmpty(SearchPattern)
+        && SearchPattern.AsSpan().IndexOfAny("*?<>\"") < 0 && Path.GetFileName(SearchPattern) == SearchPattern
+            ? Path.Combine(DirectoryPath, SearchPattern)
+            : null;
+}
 
 public sealed record LogCheckpoint(IReadOnlyDictionary<string, long> Offsets)
 {

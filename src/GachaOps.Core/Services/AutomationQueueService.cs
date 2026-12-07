@@ -1,5 +1,4 @@
-using System.Collections.Concurrent;
-using GachaOps.Core.Abstractions;
+﻿using GachaOps.Core.Abstractions;
 using GachaOps.Core.Models;
 
 namespace GachaOps.Core.Services;
@@ -310,19 +309,7 @@ public sealed class AutomationQueueService
             workflowRunId,
             taskExecutionId,
             channel));
-        var excerpt = new ConcurrentQueue<string>();
-        var progress = new InlineProgress<string>(line =>
-        {
-            var compactLine = line.Length <= 600
-                ? line
-                : string.Concat(line.AsSpan(0, 597), "...");
-            excerpt.Enqueue(compactLine);
-            LogReceived?.Invoke(adapter.Id, line);
-            while (excerpt.Count > 20)
-            {
-                excerpt.TryDequeue(out _);
-            }
-        });
+        var progress = new LogMonitor.RunProgress(line => LogReceived?.Invoke(adapter.Id, line));
 
         RunResult result;
         var startAttempted = false;
@@ -379,7 +366,7 @@ public sealed class AutomationQueueService
             State = result.State,
             Message = result.Message,
             ExitCode = result.ExitCode,
-            LogExcerpt = result.LogExcerpt ?? excerpt.ToArray(),
+            LogExcerpt = result.LogExcerpt ?? progress.GetFallbackExcerpt(),
             WorkflowRunId = workflowRunId,
             TaskExecutionId = taskExecutionId,
             Channel = channel
@@ -493,10 +480,5 @@ public sealed class AutomationQueueService
         public bool HasStarted { get; set; }
 
         public bool IsSkipped { get; set; }
-    }
-
-    private sealed class InlineProgress<T>(Action<T> handler) : IProgress<T>
-    {
-        public void Report(T value) => handler(value);
     }
 }

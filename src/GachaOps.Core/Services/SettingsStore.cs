@@ -10,7 +10,6 @@ public sealed class SettingsStore
 {
     private readonly string _settingsPath;
     private readonly string _corruptSettingsPath;
-    private readonly JsonSerializerOptions _options;
 
     public SettingsStore(string? appDataRoot = null)
     {
@@ -19,7 +18,6 @@ public sealed class SettingsStore
             "GachaOps");
         _settingsPath = Path.Combine(root, "settings.json");
         _corruptSettingsPath = Path.Combine(root, "settings.corrupt.json");
-        _options = CreateJsonOptions();
     }
 
     public string SettingsPath => _settingsPath;
@@ -31,7 +29,7 @@ public sealed class SettingsStore
             AppSettings? settings;
             await using (var stream = new FileStream(_settingsPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
             {
-                settings = await JsonSerializer.DeserializeAsync<AppSettings>(stream, _options, cancellationToken)
+                settings = await JsonSerializer.DeserializeAsync(stream, GachaOpsJsonContext.Indented.AppSettings, cancellationToken)
                     .ConfigureAwait(false);
             }
 
@@ -77,7 +75,8 @@ public sealed class SettingsStore
         {
             await using (var stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                await JsonSerializer.SerializeAsync(stream, settings, _options, cancellationToken).ConfigureAwait(false);
+                await JsonSerializer.SerializeAsync(stream, settings, GachaOpsJsonContext.Indented.AppSettings, cancellationToken)
+                    .ConfigureAwait(false);
                 stream.Flush(flushToDisk: true);
             }
             cancellationToken.ThrowIfCancellationRequested();

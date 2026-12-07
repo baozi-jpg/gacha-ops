@@ -714,23 +714,38 @@
                                     <DataGridTemplateColumn Header="结果" Width="*">
                                         <DataGridTemplateColumn.CellTemplate>
                                             <DataTemplate>
-                                                <Grid Margin="4,3" VerticalAlignment="Center">
-                                                    <TextBlock x:Name="Summary" Text="{Binding Message}" TextWrapping="Wrap" />
-                                                    <Expander x:Name="Details" Header="{Binding Message}" Visibility="Collapsed"
-                                                              IsExpanded="{Binding IsDetailsExpanded, Mode=TwoWay}">
-                                                        <ScrollViewer MaxHeight="240" Margin="0,6,0,0"
-                                                                      VerticalScrollBarVisibility="Auto"
-                                                                      HorizontalScrollBarVisibility="Disabled">
-                                                            <TextBlock Text="{Binding Record.Message}" TextWrapping="Wrap" />
-                                                        </ScrollViewer>
-                                                    </Expander>
-                                                </Grid>
-                                                <DataTemplate.Triggers>
-                                                    <DataTrigger Binding="{Binding HasDetails}" Value="True">
-                                                        <Setter TargetName="Summary" Property="Visibility" Value="Collapsed" />
-                                                        <Setter TargetName="Details" Property="Visibility" Value="Visible" />
-                                                    </DataTrigger>
-                                                </DataTemplate.Triggers>
+                                                <ContentControl Content="{Binding}" Margin="4,3" VerticalAlignment="Center"
+                                                                HorizontalContentAlignment="Stretch" Focusable="False">
+                                                    <ContentControl.Style>
+                                                        <Style TargetType="ContentControl">
+                                                            <Setter Property="ContentTemplate">
+                                                                <Setter.Value>
+                                                                    <DataTemplate>
+                                                                        <TextBlock Text="{Binding Message}" TextWrapping="Wrap" />
+                                                                    </DataTemplate>
+                                                                </Setter.Value>
+                                                            </Setter>
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding HasDetails}" Value="True">
+                                                                    <Setter Property="ContentTemplate">
+                                                                        <Setter.Value>
+                                                                            <DataTemplate>
+                                                                                <Expander Header="{Binding Message}"
+                                                                                          IsExpanded="{Binding IsDetailsExpanded, Mode=TwoWay}">
+                                                                                    <ScrollViewer MaxHeight="240" Margin="0,6,0,0"
+                                                                                                  VerticalScrollBarVisibility="Auto"
+                                                                                                  HorizontalScrollBarVisibility="Disabled">
+                                                                                        <TextBlock Text="{Binding Record.Message}" TextWrapping="Wrap" />
+                                                                                    </ScrollViewer>
+                                                                                </Expander>
+                                                                            </DataTemplate>
+                                                                        </Setter.Value>
+                                                                    </Setter>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </ContentControl.Style>
+                                                </ContentControl>
                                             </DataTemplate>
                                         </DataGridTemplateColumn.CellTemplate>
                                     </DataGridTemplateColumn>

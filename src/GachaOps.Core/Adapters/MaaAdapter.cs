@@ -1,3 +1,4 @@
+﻿using System.Buffers;
 using System.Diagnostics;
 using System.Text.Json;
 using GachaOps.Core.Models;
@@ -7,6 +8,10 @@ namespace GachaOps.Core.Adapters;
 
 public sealed class MaaAdapter : ProcessAutomationAdapter
 {
+    private const string TaskErrorMarker = "任务出错";
+    private const string RetryLimitMarker = "代理失败次数已达上限，任务已停止";
+    private static readonly SearchValues<char> ChineseAnchorChars = SearchValues.Create("任代");
+
     public MaaAdapter(LogMonitor? logMonitor = null)
         : base(logMonitor)
     {
@@ -34,14 +39,19 @@ public sealed class MaaAdapter : ProcessAutomationAdapter
 
     private static LogObservation ObserveLogLine(string line)
     {
+        if (line.AsSpan().IndexOfAny(ChineseAnchorChars) < 0
+            && !line.Contains("AllTasks", StringComparison.Ordinal))
+            return default;
+
         var runCompleted = line.Contains("任务已全部完成！", StringComparison.Ordinal)
             || line.Contains("AllTasksCompleted", StringComparison.Ordinal);
         var completedWithErrors = line.Contains("AllTasksFailed", StringComparison.Ordinal)
             || line.Contains("任务队列执行失败", StringComparison.Ordinal);
-        var internalErrorDetail = GetInternalErrorDetail(line);
+        var taskError = line.IndexOf(TaskErrorMarker, StringComparison.Ordinal);
+        var internalErrorDetail = taskError >= 0 ? GetInternalErrorDetail(line.AsSpan(taskError + TaskErrorMarker.Length)) : null;
         return new LogObservation(
             runCompleted || completedWithErrors,
-            ContainsInternalErrorMarker(line),
+            completedWithErrors || taskError >= 0 || line.Contains(RetryLimitMarker, StringComparison.Ordinal),
             InternalErrorDetail: internalErrorDetail);
     }
 
@@ -58,70 +68,21 @@ public sealed class MaaAdapter : ProcessAutomationAdapter
             return;
         }
 
-        var discovery = ToolDiscoveryService.DiscoverMaaProfiles(settings.MaaPath);
+        var discovery = ToolDiscoveryService.DiscoverMaaProfiles(settings.MaaPath, out var config);
         if (discovery is DiscoveryOutcome.Failure failure)
         {
             issues.Add(failure.Error);
             return;
         }
 
-        var profiles = ((DiscoveryOutcome.Success)discovery).Candidates;
-        if (!profiles.Contains(settings.MaaProfile, StringComparer.Ordinal))
+        if (!config!.Profiles.TryGetValue(settings.MaaProfile, out var profile))
         {
             issues.Add($"MAA 配置不存在：{settings.MaaProfile}");
             return;
         }
 
-        var root = Path.GetDirectoryName(settings.MaaPath);
-        if (string.IsNullOrWhiteSpace(root))
-        {
-            return;
-        }
-
-        var configPath = Path.Combine(root, "config", "gui.new.json");
-        try
-        {
-            using var stream = new FileStream(configPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var document = JsonDocument.Parse(stream);
-            var rootNode = document.RootElement;
-            if (rootNode.ValueKind != JsonValueKind.Object
-                || !rootNode.TryGetProperty("Configurations", out var configurations)
-                || configurations.ValueKind != JsonValueKind.Object
-                || !configurations.TryGetProperty(settings.MaaProfile, out var profile)
-                || profile.ValueKind != JsonValueKind.Object)
-            {
-                issues.Add("MAA 配置文件结构无效。");
-                return;
-            }
-
-            if (!profile.TryGetProperty("Gui", out var gui)
-                || gui.ValueKind != JsonValueKind.Object)
-            {
-                issues.Add("MAA 配置缺少 Gui 设置。");
-                return;
-            }
-
-            var runDirectly = gui.TryGetProperty("StartUpSettings", out var startup)
-                && startup.ValueKind == JsonValueKind.Object
-                && startup.TryGetProperty("RunDirectly", out var direct)
-                && direct.ValueKind == JsonValueKind.True;
-            if (!runDirectly)
-            {
-                issues.Add("请先在 MAA 中开启“启动后直接运行”。");
-            }
-        }
-        catch (JsonException exception)
-        {
-            issues.Add($"MAA 配置文件无法读取：{exception.Message}");
-        }
-        catch (IOException exception)
-        {
-            issues.Add($"MAA 配置文件读取失败：{exception.Message}");
-        }
-        catch (UnauthorizedAccessException exception)
-        {
-            issues.Add($"MAA 配置文件无法访问：{exception.Message}");
-        }
+        if (!profile.HasGui) issues.Add("MAA 配置缺少 Gui 设置。");
+        else if (!profile.RunDirectly) issues.Add("请先在 MAA 中开启“启动后直接运行”。");
     }
 
     private static bool HasExitSelfPostAction(AppSettings settings)
@@ -132,23 +93,9 @@ public sealed class MaaAdapter : ProcessAutomationAdapter
             return false;
         }
 
-        var configPath = Path.Combine(root, "config", "gui.new.json");
         try
         {
-            using var stream = new FileStream(configPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var document = JsonDocument.Parse(stream);
-            return document.RootElement.ValueKind == JsonValueKind.Object
-                && document.RootElement.TryGetProperty("Configurations", out var configurations)
-                && configurations.ValueKind == JsonValueKind.Object
-                && configurations.TryGetProperty(settings.MaaProfile, out var profile)
-                && profile.ValueKind == JsonValueKind.Object
-                && profile.TryGetProperty("Gui", out var gui)
-                && gui.ValueKind == JsonValueKind.Object
-                && gui.TryGetProperty("PostActions", out var postActions)
-                && postActions.ValueKind == JsonValueKind.String
-                && postActions.GetString()?
-                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                    .Contains("ExitSelf", StringComparer.OrdinalIgnoreCase) == true;
+            return ToolDiscoveryService.ReadMaaProfile(root, settings.MaaProfile).ExitSelf;
         }
         catch (Exception exception) when (exception is JsonException or IOException
             or UnauthorizedAccessException or InvalidOperationException
@@ -158,28 +105,15 @@ public sealed class MaaAdapter : ProcessAutomationAdapter
         }
     }
 
-    private static string? GetInternalErrorDetail(string line)
+    private static string? GetInternalErrorDetail(ReadOnlySpan<char> detail)
     {
-        const string marker = "任务出错";
-        var markerIndex = line.IndexOf(marker, StringComparison.Ordinal);
-        if (markerIndex < 0)
-        {
-            return null;
-        }
-
-        var detail = line[(markerIndex + marker.Length)..].TrimStart();
+        detail = detail.TrimStart();
         if (detail.Length == 0 || detail[0] is not (':' or '：'))
         {
             return null;
         }
 
         detail = detail[1..].Trim();
-        return detail.Length > 0 ? detail : null;
+        return detail.IsEmpty ? null : detail.ToString();
     }
-
-    private static bool ContainsInternalErrorMarker(string line) =>
-        line.Contains("AllTasksFailed", StringComparison.Ordinal)
-        || line.Contains("任务队列执行失败", StringComparison.Ordinal)
-        || line.Contains("任务出错", StringComparison.Ordinal)
-        || line.Contains("代理失败次数已达上限，任务已停止", StringComparison.Ordinal);
 }

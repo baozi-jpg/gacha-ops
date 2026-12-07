@@ -3,7 +3,6 @@ using System.Windows.Controls;
 using GachaOps.Core.Models;
 using GachaOps.Core.Services;
 using System.Windows.Input;
-using System.Windows.Media;
 
 namespace GachaOps.App;
 
@@ -67,7 +66,7 @@ public partial class AppDialog : Window
         dialog.ConfirmButton.Content = "开始补做";
         var choices = tasks.Select(task => new CheckBox
         {
-            Content = $"{ToolCatalog.Get(task.ToolId).Name} · 通道 {task.Channel}",
+            Content = $"{ToolCatalog.Get(task.ToolId).Name} · {RunStatePresentation.ChannelText(task.Channel)}",
             IsChecked = true, Tag = task, Margin = new Thickness(0, 6, 0, 6)
         }).ToArray();
         foreach (var choice in choices)
@@ -86,26 +85,26 @@ public partial class AppDialog : Window
         switch (kind)
         {
             case AppDialogKind.Success:
-                IconBadge.Background = new SolidColorBrush(RunStatePresentation.StateBackgroundColor(RunState.Succeeded));
-                IconBadge.BorderBrush = new SolidColorBrush(RunStatePresentation.StateBorderColor(RunState.Succeeded));
+                IconBadge.Background = RunStatePresentation.StateBackgroundBrush(RunState.Succeeded);
+                IconBadge.BorderBrush = RunStatePresentation.StateBorderBrush(RunState.Succeeded);
                 IconGlyph.Foreground = RunStatePresentation.StateTextBrush(RunState.Succeeded);
                 IconGlyph.Text = "✓";
                 break;
             case AppDialogKind.Information:
-                IconBadge.Background = new SolidColorBrush(RunStatePresentation.StateBackgroundColor(RunState.Running));
-                IconBadge.BorderBrush = new SolidColorBrush(RunStatePresentation.StateBorderColor(RunState.Running));
+                IconBadge.Background = RunStatePresentation.StateBackgroundBrush(RunState.Running);
+                IconBadge.BorderBrush = RunStatePresentation.StateBorderBrush(RunState.Running);
                 IconGlyph.Foreground = RunStatePresentation.StateTextBrush(RunState.Running);
                 IconGlyph.Text = "i";
                 break;
             case AppDialogKind.Warning:
-                IconBadge.Background = new SolidColorBrush(RunStatePresentation.StateBackgroundColor(RunState.Queued));
-                IconBadge.BorderBrush = new SolidColorBrush(RunStatePresentation.StateBorderColor(RunState.Queued));
+                IconBadge.Background = RunStatePresentation.StateBackgroundBrush(RunState.Queued);
+                IconBadge.BorderBrush = RunStatePresentation.StateBorderBrush(RunState.Queued);
                 IconGlyph.Foreground = RunStatePresentation.StateTextBrush(RunState.Queued);
                 IconGlyph.Text = "!";
                 break;
             case AppDialogKind.Error:
-                IconBadge.Background = new SolidColorBrush(RunStatePresentation.StateBackgroundColor(RunState.Failed));
-                IconBadge.BorderBrush = new SolidColorBrush(RunStatePresentation.StateBorderColor(RunState.Failed));
+                IconBadge.Background = RunStatePresentation.StateBackgroundBrush(RunState.Failed);
+                IconBadge.BorderBrush = RunStatePresentation.StateBorderBrush(RunState.Failed);
                 IconGlyph.Foreground = RunStatePresentation.StateTextBrush(RunState.Failed);
                 IconGlyph.Text = "×";
                 break;

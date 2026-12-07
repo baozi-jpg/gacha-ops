@@ -1,3 +1,4 @@
+﻿using System.Buffers;
 using System.Diagnostics;
 using System.Text.Json;
 using GachaOps.Core.Models;
@@ -7,12 +8,27 @@ namespace GachaOps.Core.Adapters;
 
 public sealed class BetterGiAdapter : ProcessAutomationAdapter
 {
+    private const string ErrorHeaderMarker = "] [ERR] [";
+    private static readonly string[] InternalErrorMarkers = ["脚本执行异常", "配置组执行失败"];
+    private static readonly SearchValues<char> ChineseAnchorChars = SearchValues.Create("一执任脚配树");
+    private static readonly SearchValues<string> LogEntryHeaders = SearchValues.Create(
+        ["] [INF] [", "] [WRN] [", ErrorHeaderMarker, "] [DBG] [", "] [FTL] [", "] [VRB] ["],
+        StringComparison.Ordinal);
+
     // Preserve BetterGI's support for comments and trailing commas in every profile read.
-    private static readonly JsonDocumentOptions ProfileJsonOptions = new()
+    private static readonly ConfigFileCache<ProfileConfig> ProfileConfigs = new(40, ParseProfile,
+        new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip },
+        canCache: profile => profile.Valid);
+
+    private readonly record struct ProfileConfig(bool Valid, bool ExitSelf);
+
+    private static ProfileConfig ParseProfile(JsonElement root)
     {
-        AllowTrailingCommas = true,
-        CommentHandling = JsonCommentHandling.Skip
-    };
+        if (root.ValueKind != JsonValueKind.Object) return default;
+        var exitSelf = root.TryGetProperty("CompletionAction", out var action) && action.ValueKind == JsonValueKind.String
+            && action.GetString()?.Trim() is "关闭软件" or "关闭游戏和软件";
+        return new ProfileConfig(true, exitSelf);
+    }
 
     public BetterGiAdapter(LogMonitor? logMonitor = null)
         : base(logMonitor)
@@ -68,6 +84,10 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
         var taskRunnerErrorPending = false;
         return line =>
         {
+            var hasErrorHeader = line.Contains(ErrorHeaderMarker, StringComparison.Ordinal);
+            if (!taskRunnerErrorPending && !hasErrorHeader && line.AsSpan().IndexOfAny(ChineseAnchorChars) < 0)
+                return default;
+
             var runCompleted = false;
             if (scriptGroupsMode)
             {
@@ -94,7 +114,8 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
             }
 
             var terminalTaskError = false;
-            if (IsTaskRunnerErrorHeader(line))
+            if (hasErrorHeader
+                && line.AsSpan().TrimEnd().EndsWith("BetterGenshinImpact.GameTask.TaskRunner", StringComparison.Ordinal))
             {
                 taskRunnerErrorPending = true;
             }
@@ -118,9 +139,9 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
     {
         var reportTerminalTaskError = terminalTaskError
             && !line.Contains("树脂耗尽，任务结束", StringComparison.Ordinal);
-        var internalErrorDetail = GetInternalErrorDetail(line)
+        var internalErrorDetail = GetInternalErrorDetail(line, out var containsInternalErrorMarker)
             ?? (reportTerminalTaskError ? GetTerminalTaskErrorDetail(line) : null);
-        var internalError = reportTerminalTaskError || ContainsInternalErrorMarker(line);
+        var internalError = reportTerminalTaskError || containsInternalErrorMarker;
         var blockingFailure = line.Contains("任务启动失败", StringComparison.Ordinal);
         return new LogObservation(
             runCompleted,
@@ -129,17 +150,7 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
             InternalErrorDetail: internalErrorDetail);
     }
 
-    private static bool IsTaskRunnerErrorHeader(string line) =>
-        line.Contains("] [ERR] [", StringComparison.Ordinal)
-        && line.TrimEnd().EndsWith("BetterGenshinImpact.GameTask.TaskRunner", StringComparison.Ordinal);
-
-    private static bool IsLogEntryHeader(string line) =>
-        line.Contains("] [INF] [", StringComparison.Ordinal)
-        || line.Contains("] [WRN] [", StringComparison.Ordinal)
-        || line.Contains("] [ERR] [", StringComparison.Ordinal)
-        || line.Contains("] [DBG] [", StringComparison.Ordinal)
-        || line.Contains("] [FTL] [", StringComparison.Ordinal)
-        || line.Contains("] [VRB] [", StringComparison.Ordinal);
+    private static bool IsLogEntryHeader(string line) => line.AsSpan().ContainsAny(LogEntryHeaders);
 
     private static string? GetTerminalTaskErrorDetail(string line)
     {
@@ -219,9 +230,7 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
         var label = $"BetterGI {kind}";
         try
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var document = JsonDocument.Parse(stream, ProfileJsonOptions);
-            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            if (!ProfileConfigs.Read(path).Valid)
                 issues.Add($"{label}文件结构无效：{name}");
         }
         catch (FileNotFoundException) { issues.Add($"{label}不存在：{name}"); }
@@ -266,16 +275,7 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
         var profilePath = Path.Combine(root, "User", "OneDragon", $"{profileName}.json");
         try
         {
-            using var stream = new FileStream(profilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var document = JsonDocument.Parse(stream, ProfileJsonOptions);
-            if (document.RootElement.ValueKind != JsonValueKind.Object
-                || !document.RootElement.TryGetProperty("CompletionAction", out var completionAction)
-                || completionAction.ValueKind != JsonValueKind.String)
-            {
-                return false;
-            }
-
-            return completionAction.GetString()?.Trim() is "关闭软件" or "关闭游戏和软件";
+            return ProfileConfigs.Read(profilePath).ExitSelf;
         }
         catch (Exception exception) when (exception is JsonException or IOException
             or UnauthorizedAccessException or ArgumentException or NotSupportedException)
@@ -318,28 +318,26 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
         or ('「', '」')
         or ('『', '』');
 
-    private static string? GetInternalErrorDetail(string line)
+    private static string? GetInternalErrorDetail(string line, out bool containsMarker)
     {
-        foreach (var marker in new[] { "脚本执行异常", "配置组执行失败" })
+        foreach (var marker in InternalErrorMarkers)
         {
             var markerIndex = line.IndexOf(marker, StringComparison.Ordinal);
             if (markerIndex >= 0)
             {
-                var detail = line[(markerIndex + marker.Length)..].TrimStart();
+                containsMarker = true;
+                var detail = line.AsSpan(markerIndex + marker.Length).TrimStart();
                 if (detail.Length == 0 || detail[0] is not (':' or '：'))
                 {
                     return null;
                 }
 
                 detail = detail[1..].Trim();
-                return detail.Length > 0 ? detail : null;
+                return detail.IsEmpty ? null : detail.ToString();
             }
         }
 
+        containsMarker = false;
         return null;
     }
-
-    private static bool ContainsInternalErrorMarker(string line) =>
-        line.Contains("脚本执行异常", StringComparison.Ordinal)
-        || line.Contains("配置组执行失败", StringComparison.Ordinal);
 }

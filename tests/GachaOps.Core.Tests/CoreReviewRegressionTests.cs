@@ -2,7 +2,9 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
+using System.IO.Pipes;
 using System.Net;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using GachaOps.Core.Abstractions;
@@ -19,6 +21,225 @@ internal static class CoreReviewRegressionTests
         if (!condition)
         {
             throw new InvalidOperationException(message);
+        }
+    }
+
+    public static async Task HistoryStoreInvalidatesAndRepairsAcrossStoresAsync()
+    {
+        using var area = TestArea.Create();
+        var now = new DateTimeOffset(2026, 8, 29, 4, 0, 0, TimeSpan.Zero);
+        var clock = new HistoryTestClock(now);
+        var first = new HistoryStore(area.Root, clock);
+        var second = new HistoryStore(area.Root, clock);
+        var old = CreateRecord("old", now.AddDays(-7));
+        var recent = CreateRecord("recent", now.AddMinutes(-2));
+        var tail = CreateRecord("tail", now.AddMinutes(-1));
+
+        await first.AppendAsync(old);
+        Check((await first.ReadLatestAsync(1)).Single().Id == old.Id, "保留边界上的历史记录应可读。");
+        await second.AppendAsync(recent);
+        Check((await first.ReadLatestAsync(1)).Single().Id == recent.Id, "另一实例追加后应立即更新缓存。");
+
+        var tailJson = JsonSerializer.Serialize(tail, GachaOpsJsonContext.Default.RunRecord);
+        await File.AppendAllTextAsync(second.HistoryPath, "{broken" + Environment.NewLine + tailJson);
+        var repaired = await second.ReadAllAsync();
+        Check(repaired.Select(record => record.Id).SequenceEqual([tail.Id, recent.Id, old.Id]),
+            "应清理损坏行并保留末尾无换行的有效记录。");
+        Check((await first.ReadLatestAsync(1)).Single().Id == tail.Id, "另一实例重写后应立即更新缓存。");
+
+        clock.UtcNow = now.AddTicks(1);
+        var retained = await first.ReadAllAsync();
+        Check(retained.Select(record => record.Id).SequenceEqual([tail.Id, recent.Id]), "已缓存的历史也应按七天保留期过期。");
+        var persisted = await File.ReadAllTextAsync(first.HistoryPath);
+        Check(persisted.EndsWith(Environment.NewLine, StringComparison.Ordinal)
+            && !persisted.Contains("{broken", StringComparison.Ordinal)
+            && File.ReadLines(first.HistoryPath).Count() == 2, "修复后的 JSONL 应只保留有效记录及完整换行。");
+
+        static RunRecord CreateRecord(string message, DateTimeOffset endedAt) => new()
+        {
+            ToolId = ToolId.Maa, ToolName = "MAA", State = RunState.Succeeded, Message = message,
+            StartedAt = endedAt.AddMinutes(-1), EndedAt = endedAt
+        };
+    }
+
+    private sealed class HistoryTestClock(DateTimeOffset utcNow) : TimeProvider
+    {
+        public DateTimeOffset UtcNow { get; set; } = utcNow;
+        public override DateTimeOffset GetUtcNow() => UtcNow;
+    }
+
+    public static async Task LogMonitorWakesForRotationAndScansAtExitAsync()
+    {
+        using var area = TestArea.Create();
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var active = area.File("maafw.log");
+        var backup = area.File("maafw.bak.2026.12.03-09.00.00.000.log");
+        var replacement = area.File("replacement.tmp");
+        File.WriteAllText(active, "STALE\n");
+        var monitor = new LogMonitor(TimeSpan.FromSeconds(30));
+        var source = new LogSource(area.Root, "*.log", FollowRotatedFiles: true);
+        var checkpoint = monitor.Capture(source);
+        var woke = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var seen = new List<string>();
+        var exited = false;
+        var run = monitor.MonitorCoreAsync(
+            () =>
+            {
+                if (!seen.Contains("REPLACED!!") || !seen.Contains("BACKUP")) return false;
+                File.AppendAllText(active, "FINAL");
+                return exited = true;
+            },
+            () => exited ? 0 : null,
+            DateTimeOffset.Now, source, checkpoint, line => new LogObservation(RunCompleted: line == "FINAL"),
+            TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(20),
+            new CallbackProgress<string>(line =>
+            {
+                seen.Add(line);
+                if (line == "WAKE") woke.TrySetResult();
+            }), stop.Token, CompletionFinalizationPolicy.RequireProcessExit);
+        try
+        {
+            await File.AppendAllTextAsync(active, "WAKE\n", stop.Token);
+            await woke.Task.WaitAsync(TestTimeout);
+            File.Copy(active, backup);
+            File.AppendAllText(backup, "BACKUP\n");
+            File.WriteAllText(replacement, "REPLACED!!\n");
+            Check(new FileInfo(active).Length == new FileInfo(replacement).Length, "替换文件必须与活动日志等长。");
+            File.Move(replacement, active, overwrite: true);
+
+            var result = await run.WaitAsync(TestTimeout);
+            Check(result.State == RunState.Succeeded && result.ExitCode == 0
+                && seen.Count == 4 && !seen.Contains("STALE") && seen[^1] == "FINAL",
+                "应处理唤醒、轮换尾行、等长替换，并在进程退出时读取无换行的完成标记。");
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            try { await run; }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        }
+    }
+
+    public static Task ToolConfigCachesObserveFileAndDirectoryChangesAsync()
+    {
+        using var area = TestArea.Create();
+        var executable = area.File("MAA.exe");
+        var config = area.File("config/gui.new.json");
+        Directory.CreateDirectory(area.File("config"));
+        const string original = """{"Configurations":{"Daily":{"Gui":{"StartUpSettings":{"RunDirectly":true},"PostActions":"ExitSelf"}}}}""";
+        File.WriteAllText(config, original);
+        var stamp = File.GetLastWriteTimeUtc(config);
+        var adapter = new MaaAdapter();
+        var finalize = typeof(MaaAdapter).GetMethod("GetCompletionFinalizationPolicy", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<AppSettings, CompletionFinalizationPolicy>>(adapter);
+        var settings = new AppSettings { MaaPath = executable, MaaProfile = "Daily" };
+        Check(ToolDiscoveryService.DiscoverMaaProfiles(executable) is DiscoveryOutcome.Success
+            && finalize(settings) == CompletionFinalizationPolicy.RequireProcessExit, "发现与完成策略应共享有效配置。");
+
+        File.WriteAllText(config, original.Replace("ExitSelf", "ExitNone", StringComparison.Ordinal));
+        File.SetLastWriteTimeUtc(config, stamp.AddSeconds(2));
+        Check(finalize(settings) == CompletionFinalizationPolicy.CompleteOnEvidence, "等长改写应使缓存失效。");
+        File.WriteAllText(config, "!");
+        Check(ToolDiscoveryService.DiscoverMaaProfiles(executable) is DiscoveryOutcome.Failure { Error: "MAA 配置文件已损坏。" },
+            "损坏配置应保留原有提示。");
+        File.WriteAllText(config, original);
+        Check(finalize(settings) == CompletionFinalizationPolicy.RequireProcessExit, "修复后的配置应立即重新读取。");
+
+        var groups = area.File("User/ScriptGroup");
+        Directory.CreateDirectory(groups);
+        var daily = Path.Combine(groups, "Daily.json");
+        var weekly = Path.Combine(groups, "Weekly.json");
+        File.WriteAllText(daily, "{}");
+        var list = ToolDiscoveryService.DiscoverBetterGiProfiles(executable, "ScriptGroups");
+        Check(list is DiscoveryOutcome.Success first && first.Candidates.SequenceEqual(["Daily"]), "应发现现有配置组。");
+        var directoryStamp = Directory.GetLastWriteTimeUtc(groups);
+        File.Move(daily, weekly);
+        Directory.SetLastWriteTimeUtc(groups, directoryStamp);
+        list = ToolDiscoveryService.DiscoverBetterGiProfiles(executable, "ScriptGroups");
+        Check(list is DiscoveryOutcome.Success next && next.Candidates.SequenceEqual(["Weekly"]),
+            "目录时间戳相同时也应发现配置组改名。");
+        return Task.CompletedTask;
+    }
+
+    public static Task MaaEndObserverLoadsTaskLabelsOnlyOnFailureAsync()
+    {
+        using var area = TestArea.Create();
+        var adapter = new MaaEndAdapter();
+        var create = typeof(MaaEndAdapter).GetMethod("CreateLogObserver", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<AppSettings, Func<string, LogObservation>>>(adapter);
+        var observe = create(new AppSettings { MaaEndPath = area.File("MaaEnd.exe") });
+        Check(observe("kind: tasks-completed").RunCompleted, "无任务文件时仍应识别正常完成。");
+
+        Directory.CreateDirectory(area.File("tasks"));
+        Directory.CreateDirectory(area.File("locales/interface"));
+        File.WriteAllText(area.File("tasks/tasks.json"), """{"task":[{"entry":"Task099","label":"$Task099"}]}""");
+        File.WriteAllText(area.File("locales/interface/zh_cn.json"), """{"Task099":"★ 每日任务"}""", Encoding.UTF8);
+        var failure = observe("""[Px4321] [msg=Tasker.Task.Failed] [details={"task_id":99,"entry":"Task099"}]""");
+        Check(failure.FailedWorkItemId == "Px4321:99" && failure.InternalErrorDetail == "每日任务",
+            "首次任务失败应加载当前本地化标签并去除装饰。");
+        return Task.CompletedTask;
+    }
+
+    public static Task ProcessSnapshotDetectsCurrentProcessAsync()
+    {
+        using var area = TestArea.Create();
+        using var current = Process.GetCurrentProcess();
+        var adapter = new MaaAdapter();
+        var executable = Environment.ProcessPath ?? throw new InvalidOperationException("无法确定测试进程路径。");
+        var settings = new AppSettings { MaaPath = executable };
+        Check(adapter.IsProcessRunning(settings), "适配器应识别当前测试进程。");
+        Check(!ProcessSnapshot.IsAnyProcessNameRunning($"gachaops-missing-{Guid.NewGuid():N}", null),
+            "随机生成且未启动的进程名不应被识别为运行中。");
+        settings.MaaPath = area.File($"gachaops-missing-{Guid.NewGuid():N}.exe");
+        if (!ProcessSnapshot.IsAnyProcessNameRunning(ToolCatalog.Get(ToolId.Maa).Name, null))
+        {
+            Check(!adapter.IsProcessRunning(settings), "配置名和默认名均不存在时，适配器应返回未运行。");
+        }
+
+        Check(ProcessSnapshot.FindProcessesByPaths([settings.MaaPath, executable]).Any(match => match.Id == current.Id
+            && match.StartedAt == new DateTimeOffset(current.StartTime.ToUniversalTime())),
+            "同一快照应匹配测试进程的完整路径和启动时间。");
+        return Task.CompletedTask;
+    }
+
+    public static async Task ScheduledPipeBuffersFramesAndAcknowledgesEachRequestAsync()
+    {
+        var name = $"gachaops-regression-{Guid.NewGuid():N}";
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var received = new ConcurrentQueue<ScheduledRequest>();
+        var errors = new ConcurrentQueue<Exception>();
+        var listener = ScheduledInstancePipe.ListenAsync(name, received.Enqueue, stop.Token, errors.Enqueue);
+        var now = DateTimeOffset.UtcNow;
+        ScheduledRequest[] requests =
+        [
+            new("08:17", false, now),
+            new("09:18", false, now.AddSeconds(1)),
+            new("10:19", false, now.AddSeconds(2))
+        ];
+        try
+        {
+            using (var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut,
+                       PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly))
+            {
+                await pipe.ConnectAsync(stop.Token);
+                var payload = JsonSerializer.SerializeToUtf8Bytes(requests[0], GachaOpsJsonContext.CaseSensitive.ScheduledRequest);
+                await pipe.WriteAsync(payload.AsMemory(0, 7), stop.Token);
+                await pipe.WriteAsync(payload.AsMemory(7), stop.Token);
+                await pipe.WriteAsync("\n"u8.ToArray(), stop.Token);
+                var ack = new byte[1];
+                Check(await pipe.ReadAsync(ack, stop.Token) == 1 && ack[0] == 1, "分段写入的请求应收到 ACK。");
+            }
+
+            foreach (var request in requests.Skip(1))
+            {
+                Check(await ScheduledInstancePipe.ForwardAsync(name, request, stop.Token), "每个请求都应收到 ACK。");
+            }
+            Check(received.SequenceEqual(requests) && errors.IsEmpty, "缓冲读取应保留完整请求和顺序。");
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await listener;
         }
     }
 

@@ -1,7 +1,7 @@
-using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -27,12 +27,14 @@ public partial class MainWindow : Window
     private readonly WorkflowRunner _runner;
     private readonly Dictionary<ToolId, IAutomationAdapter> _adapters;
     private readonly WorkflowTaskCoordinator _workflow = new();
-    private readonly ObservableCollection<HistoryRow> _historyRows = [];
-    private readonly ObservableCollection<ActivityItem> _activityItems = [];
+    private readonly BulkObservableCollection<HistoryRow> _historyRows = new();
+    private readonly BulkObservableCollection<ActivityItem> _activityItems;
+    private readonly Queue<ActivityItem> _pendingActivities = new(MaxActivityItems);
     private readonly List<ToolId> _runningTools = [];
     private readonly object _logBufferLock = new();
-    private readonly Queue<string> _pendingLogLines = [];
-    private readonly Queue<string> _displayedLogLines = [];
+    private readonly Queue<string> _pendingLogLines = new(MaxDisplayedLogLines);
+    private readonly Queue<string> _displayedLogLines = new(MaxDisplayedLogLines);
+    private readonly StringBuilder _logBatchBuilder = new();
     private readonly CancellationTokenSource _appCancellation = new();
     private readonly DispatcherTimer _durationTimer;
     private readonly DispatcherTimer _workflowSaveTimer;
@@ -53,13 +55,9 @@ public partial class MainWindow : Window
     private const int MinHardTimeoutMinutes = 5;
     private const int MaxHardTimeoutMinutes = 720;
     private const int MaxHistoryRows = 500;
-    private const int MaxPendingLogLines = 1000;
-    private const int MaxPendingLogCharacters = 1024 * 1024;
-    private const int LogFlushBatchSize = 200;
+    private const int MaxActivityItems = 100;
     private const int MaxDisplayedLogLines = 500;
-    private const int TargetDisplayedLogLines = 400;
     private const int MaxDisplayedLogCharacters = 512 * 1024;
-    private const int TargetDisplayedLogCharacters = 384 * 1024;
     private const int MaxDisplayedLogLineCharacters = 4000;
     private const double DragActivationDistance = 3;
     private AppSettings _settings;
@@ -67,6 +65,7 @@ public partial class MainWindow : Window
     private string _maaProfilesPath;
     private string _maaEndInstancesPath;
     private Task? _startupInitializationTask;
+    private CancellationTokenSource? _startupCountdownCancellation;
     private WorkflowTaskRow? _draggedRow;
     private Point _dragStartPoint;
     private int _workflowRevision;
@@ -76,13 +75,19 @@ public partial class MainWindow : Window
     private bool _isClosePending;
     private bool _allowClose;
     private bool _isWorkflowLifecycleLocked;
-    private bool _isStartupCountdownActive;
     private bool _isShowingToolUpdateCompletion;
-    private bool _startupRunCancelled;
+    private bool _activityFlushPending;
     private bool _logFlushScheduled;
     private int _pendingLogCharacters;
     private int _displayedLogCharacters;
     private int _droppedPendingLogLines;
+    private int _historyRevision;
+    private long _activityTimestampSecond = -1;
+    private string _activityTimestamp = string.Empty;
+    private long _logTimestampSecond = -1;
+    private string _logTimestamp = string.Empty;
+    private string? _footerMessage;
+    private Color? _footerColor;
 
     public MainWindow(AppSettings settings, ScheduledRequest? scheduledRequest = null,
         string? initialScheduledForegroundBlock = null)
@@ -106,6 +111,7 @@ public partial class MainWindow : Window
         _betterGiProfilesPath = settings.BetterGiPath.Trim();
         _maaProfilesPath = settings.MaaPath.Trim();
         _maaEndInstancesPath = settings.MaaEndPath.Trim();
+        _activityItems = new(_pendingActivities.Clear);
         _adapters = ToolCatalog.CreateAdapters().ToDictionary(adapter => adapter.Id);
         var preparation = new ToolUpdateCoordinator(
         [
@@ -136,7 +142,6 @@ public partial class MainWindow : Window
 
         _durationTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _durationTimer.Tick += (_, _) => UpdateDurations();
-        _durationTimer.Start();
         _workflowSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(450) };
         _workflowSaveTimer.Tick += WorkflowSaveTimer_Tick;
         Loaded += MainWindow_Loaded;
@@ -175,19 +180,28 @@ public partial class MainWindow : Window
         try
         {
             UpdateTabIndicator(animate: false);
-            var profileRefresh = RunWithSettingsAutoSaveSuppressed(RefreshProfiles);
-            var historyRefreshSucceeded = await RefreshHistoryAsync();
-            if (_isClosing) return;
-            if (historyRefreshSucceeded && profileRefresh.Error is not null)
+            // Keep the initial registration ordered ahead of any settings writes.
+            await _settingsSaveGate.WaitAsync(_appCancellation.Token);
+            try
             {
-                SetFooter(profileRefresh.Error, RunStatePresentation.ToneWarningColor);
+                var profileRefresh = RefreshStartupProfilesAsync();
+                var historyRefresh = RefreshHistoryAsync();
+                var registration = RefreshScheduledRegistrationAsync();
+                await Task.WhenAll(profileRefresh, historyRefresh, registration);
+                if (_isClosing) return;
+
+                if (await historyRefresh)
+                {
+                    var profileError = await profileRefresh;
+                    SetFooter(profileError ?? "准备就绪", profileError is null
+                        ? RunStatePresentation.ToneSuccessColor : RunStatePresentation.ToneWarningColor);
+                }
+                _initializationComplete = true;
             }
-            else if (historyRefreshSucceeded)
+            finally
             {
-                SetFooter("准备就绪", RunStatePresentation.ToneSuccessColor);
+                _settingsSaveGate.Release();
             }
-            RefreshScheduledRegistration();
-            _initializationComplete = true;
             if (_initialScheduledRequest is not null)
                 await HandleScheduledRequestAsync(_initialScheduledRequest, _initialScheduledForegroundBlock);
             else await _runner.RunStartupIfEnabledAsync();
@@ -319,6 +333,7 @@ public partial class MainWindow : Window
         }
 
         var transform = EnsureMutableTranslateTransform(site);
+        site.BeginAnimation(UIElement.VisibilityProperty, null);
         var targetHeight = 0d;
         if (expanded)
         {
@@ -338,6 +353,13 @@ public partial class MainWindow : Window
         }
 
         var duration = TimeSpan.FromMilliseconds(200);
+        if (!expanded)
+        {
+            // Keep the site visible only for the closing animation, then restore the template trigger.
+            var visibility = new ObjectAnimationUsingKeyFrames { Duration = duration, FillBehavior = FillBehavior.Stop };
+            visibility.KeyFrames.Add(new DiscreteObjectKeyFrame(Visibility.Visible, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+            site.BeginAnimation(UIElement.VisibilityProperty, visibility);
+        }
         AnimateDouble(site, FrameworkElement.MaxHeightProperty, targetHeight, duration, RevealMotionSpline);
         AnimateDouble(site, UIElement.OpacityProperty, expanded ? 1 : 0, duration, RevealMotionSpline);
         AnimateDouble(transform, TranslateTransform.YProperty, expanded ? 0 : -6, duration, RevealMotionSpline);
@@ -431,10 +453,11 @@ public partial class MainWindow : Window
 
     private async Task<bool> WaitForStartupRunDelayAsync()
     {
-        _startupRunCancelled = false;
-        _isStartupCountdownActive = true;
+        using var countdown = CancellationTokenSource.CreateLinkedTokenSource(_appCancellation.Token);
+        _startupCountdownCancellation = countdown;
+        var displayedSeconds = (int)StartupRunDelay.TotalSeconds;
         CancelStartupRunButton.IsEnabled = true;
-        StartupCountdownSecondsText.Text = ((int)StartupRunDelay.TotalSeconds).ToString();
+        StartupCountdownSecondsText.Text = displayedSeconds.ToString();
         StartupCountdownOverlay.Visibility = Visibility.Visible;
         SetFooter("自动运行即将开始，可打开窗口取消", RunStatePresentation.ToneWarningColor);
 
@@ -453,28 +476,29 @@ public partial class MainWindow : Window
         var stopwatch = Stopwatch.StartNew();
         try
         {
-            while (stopwatch.Elapsed < StartupRunDelay)
+            while (true)
             {
-                if (_startupRunCancelled)
+                var remaining = StartupRunDelay - stopwatch.Elapsed;
+                if (remaining <= TimeSpan.Zero) return !countdown.IsCancellationRequested;
+
+                var seconds = (int)Math.Ceiling(remaining.TotalSeconds);
+                if (seconds != displayedSeconds)
                 {
-                    return false;
+                    StartupCountdownSecondsText.Text = seconds.ToString();
+                    displayedSeconds = seconds;
                 }
 
-                var remaining = StartupRunDelay - stopwatch.Elapsed;
-                StartupCountdownSecondsText.Text = Math.Max(1, (int)Math.Ceiling(remaining.TotalSeconds)).ToString();
-                await Task.Delay(TimeSpan.FromMilliseconds(100), _appCancellation.Token);
+                var untilNextSecond = remaining - TimeSpan.FromSeconds(seconds - 1);
+                await Task.Delay((int)Math.Ceiling(untilNextSecond.TotalMilliseconds), countdown.Token);
             }
-
-            return !_startupRunCancelled;
         }
-        catch (OperationCanceledException) when (_appCancellation.IsCancellationRequested)
+        catch (OperationCanceledException) when (countdown.IsCancellationRequested)
         {
             return false;
         }
         finally
         {
-            stopwatch.Stop();
-            _isStartupCountdownActive = false;
+            _startupCountdownCancellation = null;
             StartupCountdownRingRotation.BeginAnimation(RotateTransform.AngleProperty, null);
             StartupCountdownRingRotation.Angle = 0;
             StartupCountdownOverlay.Visibility = Visibility.Collapsed;
@@ -483,13 +507,9 @@ public partial class MainWindow : Window
 
     private void CancelStartupRunButton_Click(object sender, RoutedEventArgs e)
     {
-        if (!_isStartupCountdownActive)
-        {
-            return;
-        }
-
-        _startupRunCancelled = true;
+        if (_startupCountdownCancellation is not { } countdown) return;
         CancelStartupRunButton.IsEnabled = false;
+        countdown.Cancel();
     }
 
     private void CancelToolUpdateButton_Click(object sender, RoutedEventArgs e)
@@ -658,7 +678,7 @@ public partial class MainWindow : Window
                 var scheduleChanged = !ScheduleSettingsEqual(settings, _settings);
                 _settings = settings;
                 if (scheduleChange is not null) ApplySavedScheduleToControls();
-                if (scheduleChanged) RefreshScheduledRegistration(settingsSaved: true);
+                if (scheduleChanged) await RefreshScheduledRegistrationAsync(settingsSaved: true);
                 _savedWorkflowRevision = targetWorkflowRevision;
             }
             else
@@ -1004,6 +1024,43 @@ public partial class MainWindow : Window
             betterGi.Error ?? maa.Error ?? maaEnd.Error);
     }
 
+    private async Task<string?> RefreshStartupProfilesAsync()
+    {
+        var betterGiPath = BetterGiPathTextBox.Text.Trim();
+        var maaPath = MaaPathTextBox.Text.Trim();
+        var maaEndPath = MaaEndPathTextBox.Text.Trim();
+        var mode = SelectedBetterGiMode();
+        var useBetterGi = UseBetterGiCheckBox.IsChecked == true;
+        var useMaa = UseMaaCheckBox.IsChecked == true;
+        var useMaaEnd = UseMaaEndCheckBox.IsChecked == true;
+        var profiles = await Task.Run(() => (
+            BetterGi: useBetterGi && betterGiPath.Length != 0
+                ? ToolDiscoveryService.DiscoverBetterGiProfiles(betterGiPath, mode) : null,
+            Maa: useMaa && maaPath.Length != 0 ? ToolDiscoveryService.DiscoverMaaProfiles(maaPath) : null,
+            MaaEnd: useMaaEnd && maaEndPath.Length != 0 ? ToolDiscoveryService.DiscoverMaaEndInstances(maaEndPath) : null),
+            _appCancellation.Token);
+        if (_isClosing) return null;
+
+        return RunWithSettingsAutoSaveSuppressed(() =>
+        {
+            var betterGiError = useBetterGi && UseBetterGiCheckBox.IsChecked == true && mode == SelectedBetterGiMode()
+                ? ApplyStartupDiscovery(BetterGiProfileComboBox, BetterGiPathTextBox, betterGiPath, profiles.BetterGi) : null;
+            var maaError = useMaa && UseMaaCheckBox.IsChecked == true
+                ? ApplyStartupDiscovery(MaaProfileComboBox, MaaPathTextBox, maaPath, profiles.Maa) : null;
+            var maaEndError = useMaaEnd && UseMaaEndCheckBox.IsChecked == true
+                ? ApplyStartupDiscovery(MaaEndInstanceComboBox, MaaEndPathTextBox, maaEndPath, profiles.MaaEnd) : null;
+            return betterGiError ?? maaError ?? maaEndError;
+        });
+    }
+
+    private static string? ApplyStartupDiscovery(ComboBox comboBox, TextBox pathBox, string path, DiscoveryOutcome? outcome)
+    {
+        if (!string.Equals(path, pathBox.Text.Trim(), StringComparison.OrdinalIgnoreCase)) return null;
+        if (outcome is not null) return ApplyDiscovery(comboBox, outcome).Error;
+        RefreshCombo(comboBox, []);
+        return null;
+    }
+
     private string? RefreshChangedProfilePaths()
     {
         string? error = null;
@@ -1030,6 +1087,7 @@ public partial class MainWindow : Window
         }
 
         // Even a matching profile name belongs to a different installation. Require a new selection.
+        ToolIconLoader.Invalidate(path);
         RefreshCombo(comboBox, []);
         previousPath = path;
     }
@@ -1125,6 +1183,7 @@ public partial class MainWindow : Window
         {
             return;
         }
+        ToolIconLoader.Invalidate(dialog.FileName);
         var refresh = RunWithSettingsAutoSaveSuppressed(() =>
         {
             switch (tag)
@@ -1719,7 +1778,13 @@ public partial class MainWindow : Window
         IReadOnlyList<RunRecord> records;
         try
         {
-            records = await _historyStore.ReadLatestAsync(MaxHistoryRows, _appCancellation.Token);
+            int revision;
+            do
+            {
+                revision = _historyRevision;
+                records = await Task.Run(() => _historyStore.ReadLatestAsync(MaxHistoryRows, _appCancellation.Token));
+                if (_isClosing) return false;
+            } while (revision != _historyRevision);
         }
         catch (OperationCanceledException) when (_appCancellation.IsCancellationRequested)
         {
@@ -1731,14 +1796,45 @@ public partial class MainWindow : Window
             return false;
         }
 
-        _historyRows.Clear();
-        foreach (var record in records)
-        {
-            _historyRows.Add(HistoryRow.From(record));
-        }
-        UpdateHistoryEmptyState();
+        ApplyHistoryRows(records);
         return true;
     }
+
+    private void ApplyHistoryRows(IReadOnlyList<RunRecord> records)
+    {
+        if (_historyRows.Count == records.Count)
+        {
+            var index = 0;
+            while (index < records.Count && HistoryRecordsMatch(_historyRows[index].Record, records[index])) index++;
+            if (index == records.Count)
+            {
+                UpdateHistoryEmptyState();
+                return;
+            }
+        }
+
+        var existingRows = new Dictionary<Guid, HistoryRow>(_historyRows.Count);
+        foreach (var row in _historyRows) existingRows.TryAdd(row.Record.Id, row);
+
+        var nextRows = new HistoryRow[records.Count];
+        for (var index = 0; index < records.Count; index++)
+        {
+            var record = records[index];
+            nextRows[index] = existingRows.Remove(record.Id, out var row) && HistoryRecordsMatch(row.Record, record)
+                ? row : HistoryRow.From(record);
+        }
+        _historyRevision++;
+        _historyRows.ReplaceAll(nextRows);
+        UpdateHistoryEmptyState();
+    }
+
+    private static bool HistoryRecordsMatch(RunRecord left, RunRecord right) =>
+        ReferenceEquals(left, right) || (left.Id == right.Id && left.State == right.State
+            && left.EndedAt.EqualsExact(right.EndedAt) && left.Message == right.Message && left.ExitCode == right.ExitCode
+            && left.ToolId == right.ToolId && left.ToolName == right.ToolName && left.StartedAt.EqualsExact(right.StartedAt)
+            && left.WorkflowRunId == right.WorkflowRunId && left.ParentWorkflowRunId == right.ParentWorkflowRunId
+            && left.TaskExecutionId == right.TaskExecutionId && left.Channel == right.Channel
+            && left.LogExcerpt.Count == right.LogExcerpt.Count && left.LogExcerpt.SequenceEqual(right.LogExcerpt));
 
     private Task ShowSavedHistoryRecordAsync(RunRecord record)
     {
@@ -1752,6 +1848,7 @@ public partial class MainWindow : Window
                 insertionIndex++;
             }
 
+            _historyRevision++;
             _historyRows.Insert(insertionIndex, HistoryRow.From(record));
             while (_historyRows.Count > MaxHistoryRows)
             {
@@ -1802,6 +1899,7 @@ public partial class MainWindow : Window
         {
             _runningTools.Remove(update.ToolId);
         }
+        UpdateDurationTimer();
 
         if (_runner.StopAfterCurrentRequested)
         {
@@ -1837,18 +1935,19 @@ public partial class MainWindow : Window
         var compactLine = line.Length <= MaxDisplayedLogLineCharacters
             ? line
             : string.Concat(line.AsSpan(0, MaxDisplayedLogLineCharacters - 3), "...");
-        var formatted = $"[{DateTime.Now:HH:mm:ss}] [{ToolName(toolId)}] {compactLine}{Environment.NewLine}";
         var scheduleFlush = false;
         lock (_logBufferLock)
         {
-            _pendingLogLines.Enqueue(formatted);
-            _pendingLogCharacters += formatted.Length;
-            while (_pendingLogLines.Count > MaxPendingLogLines
-                   || _pendingLogCharacters > MaxPendingLogCharacters)
+            var timestamp = GetTimestamp(ref _logTimestampSecond, ref _logTimestamp);
+            var formatted = $"[{timestamp}] [{ToolName(toolId)}] {compactLine}{Environment.NewLine}";
+            while (_pendingLogLines.Count >= MaxDisplayedLogLines
+                   || _pendingLogCharacters + formatted.Length > MaxDisplayedLogCharacters)
             {
                 _pendingLogCharacters -= _pendingLogLines.Dequeue().Length;
                 _droppedPendingLogLines++;
             }
+            _pendingLogLines.Enqueue(formatted);
+            _pendingLogCharacters += formatted.Length;
 
             if (!_logFlushScheduled)
             {
@@ -1865,74 +1964,58 @@ public partial class MainWindow : Window
 
     private void FlushPendingLogs()
     {
-        if (_isClosing)
+        List<string> batch;
+        lock (_logBufferLock)
         {
-            lock (_logBufferLock)
+            _logFlushScheduled = false;
+            if (_isClosing || _pendingLogLines.Count == 0)
             {
                 _pendingLogLines.Clear();
                 _pendingLogCharacters = 0;
                 _droppedPendingLogLines = 0;
-                _logFlushScheduled = false;
+                return;
             }
-            return;
-        }
 
-        var batch = new List<string>(LogFlushBatchSize + 1);
-        var scheduleNextFlush = false;
-        lock (_logBufferLock)
-        {
+            batch = new List<string>(_pendingLogLines.Count + (_droppedPendingLogLines > 0 ? 1 : 0));
             if (_droppedPendingLogLines > 0)
             {
-                batch.Add($"[{DateTime.Now:HH:mm:ss}] [GachaOps] 高频日志已省略 {_droppedPendingLogLines} 行，完整内容请查看原工具日志。{Environment.NewLine}");
-                _droppedPendingLogLines = 0;
+                var timestamp = GetTimestamp(ref _logTimestampSecond, ref _logTimestamp);
+                batch.Add($"[{timestamp}] [GachaOps] 高频日志已省略 {_droppedPendingLogLines} 行，完整内容请查看原工具日志。{Environment.NewLine}");
             }
 
-            while (batch.Count < LogFlushBatchSize && _pendingLogLines.Count > 0)
-            {
-                var pending = _pendingLogLines.Dequeue();
-                _pendingLogCharacters -= pending.Length;
-                batch.Add(pending);
-            }
-
-            scheduleNextFlush = _pendingLogLines.Count > 0;
-            if (!scheduleNextFlush)
-            {
-                _logFlushScheduled = false;
-            }
+            while (_pendingLogLines.TryDequeue(out var line)) batch.Add(line);
+            _pendingLogCharacters = 0;
+            _droppedPendingLogLines = 0;
         }
 
-        if (batch.Count > 0)
-        {
-            AppendLogBatch(batch);
-        }
-
-        if (scheduleNextFlush && !Dispatcher.HasShutdownStarted)
-        {
-            _ = Dispatcher.BeginInvoke(FlushPendingLogs, DispatcherPriority.Background);
-        }
+        AppendLogBatch(batch);
     }
 
     private void AppendLogBatch(IReadOnlyList<string> batch)
     {
-        var appendedText = string.Concat(batch);
+        var trimmed = false;
+        var appendedCharacters = 0;
         foreach (var line in batch)
         {
-            _displayedLogLines.Enqueue(line);
-            _displayedLogCharacters += line.Length;
-        }
-
-        LiveLogTextBox.AppendText(appendedText);
-        if (_displayedLogLines.Count > MaxDisplayedLogLines
-            || _displayedLogCharacters > MaxDisplayedLogCharacters)
-        {
-            while (_displayedLogLines.Count > TargetDisplayedLogLines
-                   || _displayedLogCharacters > TargetDisplayedLogCharacters)
+            while (_displayedLogLines.Count >= MaxDisplayedLogLines
+                   || _displayedLogCharacters + line.Length > MaxDisplayedLogCharacters)
             {
                 _displayedLogCharacters -= _displayedLogLines.Dequeue().Length;
+                trimmed = true;
             }
-
-            LiveLogTextBox.Text = string.Concat(_displayedLogLines);
+            _displayedLogLines.Enqueue(line);
+            _displayedLogCharacters += line.Length;
+            appendedCharacters += line.Length;
         }
+
+        _logBatchBuilder.Clear();
+        _logBatchBuilder.EnsureCapacity(trimmed ? _displayedLogCharacters : appendedCharacters);
+        var lines = trimmed ? (IEnumerable<string>)_displayedLogLines : batch;
+        foreach (var line in lines) _logBatchBuilder.Append(line);
+
+        var text = _logBatchBuilder.ToString();
+        if (trimmed) LiveLogTextBox.Text = text;
+        else LiveLogTextBox.AppendText(text);
 
         if (TechnicalLogExpander.IsExpanded)
         {
@@ -1952,6 +2035,7 @@ public partial class MainWindow : Window
 
         _displayedLogLines.Clear();
         _displayedLogCharacters = 0;
+        _logBatchBuilder.Clear();
         LiveLogTextBox.Clear();
     }
 
@@ -1976,31 +2060,55 @@ public partial class MainWindow : Window
     private void AddActivity(ToolStatusUpdate update)
     {
         var channel = update.Channel ?? _workflow.ChannelFor(update.ToolId);
-        var channelText = channel is { } ch ? $"通道 {ch}" : string.Empty;
         var isHighlighted = update.State is RunState.Running
             or RunState.Failed
             or RunState.TimedOut
             or RunState.CompletedWithErrors;
 
-        _activityItems.Add(new ActivityItem(
-            DateTime.Now.ToString("HH:mm:ss"),
-            channelText,
+        if (_pendingActivities.Count == MaxActivityItems) _pendingActivities.Dequeue();
+        _pendingActivities.Enqueue(new ActivityItem(
+            GetTimestamp(ref _activityTimestampSecond, ref _activityTimestamp),
+            RunStatePresentation.ChannelText(channel),
             ToolDisplayName(update.ToolId),
             RunStatePresentation.StateName(update),
             RunStatePresentation.ActivityMessage(update),
-            new SolidColorBrush(RunStatePresentation.StateAccentColor(update.State)),
-            new SolidColorBrush(RunStatePresentation.StateBackgroundColor(update.State)),
-            new SolidColorBrush(RunStatePresentation.StateBorderColor(update.State)),
+            RunStatePresentation.StateAccentBrush(update.State),
+            RunStatePresentation.StateBackgroundBrush(update.State),
+            RunStatePresentation.StateBorderBrush(update.State),
             RunStatePresentation.StateTextBrush(update.State),
             isHighlighted));
 
-        while (_activityItems.Count > 100)
+        if (_activityFlushPending) return;
+        _activityFlushPending = true;
+        _ = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(FlushPendingActivities));
+    }
+
+    private void FlushPendingActivities()
+    {
+        _activityFlushPending = false;
+        if (_isClosing || _pendingActivities.Count == 0)
         {
-            _activityItems.RemoveAt(0);
+            _pendingActivities.Clear();
+            return;
         }
 
+        var batch = _pendingActivities.ToArray();
+        _pendingActivities.Clear();
+        _activityItems.AppendCapped(batch, MaxActivityItems);
         UpdateActivityEmptyState();
-        ActivityListBox.ScrollIntoView(_activityItems[^1]);
+        if (_activityItems.Count > 0) ActivityListBox.ScrollIntoView(_activityItems[^1]);
+    }
+
+    private static string GetTimestamp(ref long cachedSecond, ref string timestamp)
+    {
+        var now = DateTime.Now;
+        var second = now.Ticks / TimeSpan.TicksPerSecond;
+        if (second != cachedSecond)
+        {
+            timestamp = now.ToString("HH:mm:ss");
+            cachedSecond = second;
+        }
+        return timestamp;
     }
 
     private void UpdateActivityEmptyState() =>
@@ -2011,11 +2119,27 @@ public partial class MainWindow : Window
 
     private void SetFooter(string message, Color color)
     {
-        FooterText.Text = message;
-        FooterStatusDot.Fill = new SolidColorBrush(color);
+        if (_footerMessage != message)
+        {
+            FooterText.Text = message;
+            _footerMessage = message;
+        }
+        if (_footerColor != color)
+        {
+            FooterStatusDot.Fill = RunStatePresentation.GetFrozenBrush(color);
+            _footerColor = color;
+        }
     }
 
     private void UpdateDurations() => _workflow.UpdateDurations(DateTimeOffset.Now);
+
+    private void UpdateDurationTimer()
+    {
+        var active = !_isClosing && (_runningTools.Count > 0
+            || (_runner.IsBusy && _workflow.Rows.Any(static row => row.HasActiveDuration)));
+        if (active) _durationTimer.Start();
+        else _durationTimer.Stop();
+    }
 
     private bool IsWorkflowEditingLocked =>
         _isWorkflowLifecycleLocked || _isClosePending || _isClosing || _runner.IsBusy;
@@ -2033,6 +2157,7 @@ public partial class MainWindow : Window
         {
             _runningTools.Clear();
         }
+        UpdateDurationTimer();
 
         RunAllButton.IsEnabled = !locked;
         WorkflowLockedBadge.Visibility = _runner.IsBusy ? Visibility.Visible : Visibility.Collapsed;
@@ -2072,8 +2197,8 @@ public partial class MainWindow : Window
         Brush StateForeground,
         bool IsHighlighted)
     {
-        private static readonly Brush ActiveToolBrush = CreateBrush(24, 24, 27);
-        private static readonly Brush PastToolBrush = CreateBrush(82, 82, 91);
+        private static readonly Brush ActiveToolBrush = RunStatePresentation.GetFrozenBrush(Color.FromRgb(24, 24, 27));
+        private static readonly Brush PastToolBrush = RunStatePresentation.GetFrozenBrush(Color.FromRgb(82, 82, 91));
 
         public Visibility ChannelVisibility => string.IsNullOrWhiteSpace(ChannelText)
             ? Visibility.Collapsed
@@ -2086,13 +2211,6 @@ public partial class MainWindow : Window
         public FontWeight ToolFontWeight => IsHighlighted ? FontWeights.SemiBold : FontWeights.Medium;
 
         public Brush ToolForeground => IsHighlighted ? ActiveToolBrush : PastToolBrush;
-
-        private static SolidColorBrush CreateBrush(byte r, byte g, byte b)
-        {
-            var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
-            brush.Freeze();
-            return brush;
-        }
     }
 
     private sealed record HistoryRow(
@@ -2116,9 +2234,9 @@ public partial class MainWindow : Window
             RunStatePresentation.StateName(record.State),
             RunStatePresentation.FormatDuration(record.Duration),
             RunStatePresentation.HistoryMessage(record),
-            new SolidColorBrush(RunStatePresentation.StateBackgroundColor(record.State)),
-            new SolidColorBrush(RunStatePresentation.StateBorderColor(record.State)),
-            new SolidColorBrush(RunStatePresentation.StateAccentColor(record.State)),
+            RunStatePresentation.StateBackgroundBrush(record.State),
+            RunStatePresentation.StateBorderBrush(record.State),
+            RunStatePresentation.StateAccentBrush(record.State),
             RunStatePresentation.StateTextBrush(record.State));
     }
 }

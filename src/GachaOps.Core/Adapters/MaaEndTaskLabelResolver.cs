@@ -45,11 +45,7 @@ internal static class MaaEndTaskLabelResolver
     {
         try
         {
-            return Directory.Exists(tasksDirectory)
-                ? Directory.EnumerateFiles(tasksDirectory, "*.json", SearchOption.AllDirectories)
-                    .OrderBy(path => path, StringComparer.Ordinal)
-                    .ToArray()
-                : Array.Empty<string>();
+            return Directory.EnumerateFiles(tasksDirectory, "*.json", SearchOption.AllDirectories).ToArray();
         }
         catch (IOException)
         {
@@ -65,9 +61,20 @@ internal static class MaaEndTaskLabelResolver
     {
         try
         {
-            return File.Exists(path)
-                ? JsonDocument.Parse(File.ReadAllText(path))
-                : null;
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            Span<byte> header = stackalloc byte[4];
+            var headerLength = stream.ReadAtLeast(header, header.Length, throwOnEndOfStream: false);
+            if (header[..headerLength].StartsWith(Encoding.Unicode.Preamble)
+                || header[..headerLength].StartsWith(Encoding.BigEndianUnicode.Preamble)
+                || header[..headerLength].StartsWith<byte>([0, 0, 0xFE, 0xFF]))
+            {
+                stream.Position = 0;
+                using var reader = new StreamReader(stream);
+                return JsonDocument.Parse(reader.ReadToEnd());
+            }
+
+            stream.Position = header[..headerLength].StartsWith(Encoding.UTF8.Preamble) ? Encoding.UTF8.Preamble.Length : 0;
+            return JsonDocument.Parse(stream);
         }
         catch (JsonException)
         {
