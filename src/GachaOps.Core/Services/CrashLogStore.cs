@@ -14,7 +14,6 @@ public sealed class CrashLogStore
     private static readonly Encoding Utf8WithoutBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
     private readonly string _crashPath;
     private readonly TimeProvider _timeProvider;
-    private readonly JsonSerializerOptions _options = new() { WriteIndented = false };
 
     public CrashLogStore(string? appDataRoot = null, TimeProvider? timeProvider = null)
     {
@@ -43,7 +42,7 @@ public sealed class CrashLogStore
                     Limit(exception.GetType().FullName ?? exception.GetType().Name, ExceptionTypeLengthLimit),
                     Limit(exception.Message, MessageLengthLimit),
                     Limit(exception.StackTrace, StackTraceLengthLimit));
-                var line = JsonSerializer.Serialize(record, _options) + Environment.NewLine;
+                var line = JsonSerializer.Serialize(record, GachaOpsJsonContext.CaseSensitive.CrashLogRecord) + Environment.NewLine;
                 File.AppendAllText(_crashPath, line, Utf8WithoutBom);
             });
             return true;
@@ -78,7 +77,7 @@ public sealed class CrashLogStore
 
         var cutoff = _timeProvider.GetUtcNow().AddDays(-7);
         var retainedRecords = new List<CrashLogRecord>();
-        var rewriteRequired = !EndsWithLineBreak(_crashPath);
+        bool rewriteRequired;
         using (var stream = new FileStream(
                    _crashPath,
                    FileMode.Open,
@@ -86,8 +85,9 @@ public sealed class CrashLogStore
                    FileShare.Read,
                    bufferSize: 16 * 1024,
                    FileOptions.SequentialScan))
-        using (var reader = new StreamReader(stream, Utf8WithoutBom, detectEncodingFromByteOrderMarks: true))
         {
+            rewriteRequired = !EndsWithLineBreak(stream);
+            using var reader = new StreamReader(stream, Utf8WithoutBom, detectEncodingFromByteOrderMarks: true);
             while (reader.ReadLine() is { } line)
             {
                 if (string.IsNullOrWhiteSpace(line))
@@ -98,7 +98,7 @@ public sealed class CrashLogStore
 
                 try
                 {
-                    var record = JsonSerializer.Deserialize<CrashLogRecord>(line, _options);
+                    var record = JsonSerializer.Deserialize(line, GachaOpsJsonContext.CaseSensitive.CrashLogRecord);
                     if (record is null || record.Timestamp < cutoff)
                     {
                         rewriteRequired = true;
@@ -137,7 +137,7 @@ public sealed class CrashLogStore
             {
                 foreach (var record in records)
                 {
-                    writer.WriteLine(JsonSerializer.Serialize(record, _options));
+                    writer.WriteLine(JsonSerializer.Serialize(record, GachaOpsJsonContext.CaseSensitive.CrashLogRecord));
                 }
             }
 
@@ -152,9 +152,8 @@ public sealed class CrashLogStore
         }
     }
 
-    private static bool EndsWithLineBreak(string path)
+    private static bool EndsWithLineBreak(FileStream stream)
     {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (stream.Length == 0)
         {
             return true;
@@ -162,6 +161,7 @@ public sealed class CrashLogStore
 
         stream.Seek(-1, SeekOrigin.End);
         var finalByte = stream.ReadByte();
+        stream.Position = 0;
         return finalByte is '\r' or '\n';
     }
 
@@ -183,7 +183,7 @@ public sealed class CrashLogStore
         return value.Length <= maximumLength ? value : value[..maximumLength];
     }
 
-    private sealed record CrashLogRecord(
+    internal sealed record CrashLogRecord(
         DateTimeOffset Timestamp,
         string Source,
         string Version,

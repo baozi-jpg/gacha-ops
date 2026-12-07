@@ -1,4 +1,6 @@
+﻿using System.Buffers;
 using System.Diagnostics;
+using System.IO.Enumeration;
 using System.Runtime.InteropServices;
 using System.Text;
 using GachaOps.Core.Models;
@@ -8,36 +10,39 @@ namespace GachaOps.Core.Services;
 
 public sealed class LogMonitor
 {
-    private const int ReadBufferCharacters = 8 * 1024;
+    private const int ReadBufferSize = 64 * 1024;
     private const int MaxBufferedLineCharacters = 64 * 1024;
     private const int LongLineOverlapCharacters = 512;
     private const int MaxExcerptLines = 20;
     private const int MaxInternalErrorDetails = 8;
     private const int MaxInternalErrorDetailCharacters = 240;
     private const int ContinuityWindowBytes = 64;
+    private static readonly TimeSpan OpenWriterProbeInterval = TimeSpan.FromMilliseconds(50);
+    private static readonly TimeSpan VerificationInterval = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan MissingFileFlushGrace = TimeSpan.FromMilliseconds(25);
+    private static readonly TimeSpan DefaultPollInterval = TimeSpan.FromMilliseconds(750);
     private readonly TimeSpan _pollInterval;
 
     public LogMonitor(TimeSpan? pollInterval = null)
     {
-        _pollInterval = pollInterval ?? TimeSpan.FromMilliseconds(750);
+        _pollInterval = pollInterval ?? DefaultPollInterval;
     }
 
     public LogCheckpoint Capture(LogSource source)
     {
         var offsets = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         var fileStates = new Dictionary<string, LogCheckpoint.FileState>(StringComparer.OrdinalIgnoreCase);
-        var unreadableExistingFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var file in EnumerateLogFiles(source, out _))
+        var files = new List<LogFile>();
+        EnumerateLogFiles(source, files, out _);
+        foreach (var file in files)
         {
-            long? knownLength = null;
             try
             {
-                knownLength = new FileInfo(file).Length;
-                using var stream = OpenLogFile(file);
+                using var stream = OpenLogFile(file.Path);
                 var offset = stream.Length;
                 var fileState = CaptureFileState(stream, offset);
-                offsets[file] = offset;
-                fileStates[file] = fileState;
+                offsets[file.Path] = offset;
+                fileStates[file.Path] = fileState;
             }
             catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
             {
@@ -47,21 +52,13 @@ public sealed class LogMonitor
             {
                 // Preserve the baseline of an existing unreadable/locked file so later scans
                 // never re-read pre-launch log evidence from byte 0.
-                if (knownLength is { } length)
-                {
-                    offsets[file] = length;
-                }
-                else
-                {
-                    unreadableExistingFiles.Add(file);
-                }
+                offsets[file.Path] = file.Metadata.Length;
             }
         }
 
         return new LogCheckpoint(offsets)
         {
-            FileStates = fileStates,
-            UnreadableExistingFiles = unreadableExistingFiles
+            FileStates = fileStates
         };
     }
 
@@ -77,7 +74,7 @@ public sealed class LogMonitor
         CancellationToken cancellationToken,
         CompletionFinalizationPolicy completionFinalizationPolicy = CompletionFinalizationPolicy.CompleteOnEvidence)
     {
-        return await MonitorCoreAsync(
+        return await MonitorSessionAsync(
             () => SafeHasExited(process),
             () => SafeExitCode(process),
             startedAt,
@@ -88,10 +85,11 @@ public sealed class LogMonitor
             hardTimeout,
             progress,
             cancellationToken,
-            completionFinalizationPolicy).ConfigureAwait(false);
+            completionFinalizationPolicy,
+            process).ConfigureAwait(false);
     }
 
-    public async Task<RunResult> MonitorCoreAsync(
+    public Task<RunResult> MonitorCoreAsync(
         Func<bool> hasExited,
         Func<int?> getExitCode,
         DateTimeOffset startedAt,
@@ -102,21 +100,31 @@ public sealed class LogMonitor
         TimeSpan hardTimeout,
         IProgress<string>? progress,
         CancellationToken cancellationToken,
-        CompletionFinalizationPolicy completionFinalizationPolicy = CompletionFinalizationPolicy.CompleteOnEvidence)
+        CompletionFinalizationPolicy completionFinalizationPolicy = CompletionFinalizationPolicy.CompleteOnEvidence) =>
+        MonitorSessionAsync(hasExited, getExitCode, startedAt, source, checkpoint, observeLine, noLogTimeout,
+            hardTimeout, progress, cancellationToken, completionFinalizationPolicy, process: null);
+
+    private async Task<RunResult> MonitorSessionAsync(
+        Func<bool> hasExited,
+        Func<int?> getExitCode,
+        DateTimeOffset startedAt,
+        LogSource source,
+        LogCheckpoint checkpoint,
+        Func<string, LogObservation> observeLine,
+        TimeSpan noLogTimeout,
+        TimeSpan hardTimeout,
+        IProgress<string>? progress,
+        CancellationToken cancellationToken,
+        CompletionFinalizationPolicy completionFinalizationPolicy,
+        Process? process)
     {
-        var offsets = new Dictionary<string, long>(checkpoint.Offsets, StringComparer.OrdinalIgnoreCase);
-        var carries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var decodeStates = new Dictionary<string, Utf8FileDecodeState>(StringComparer.OrdinalIgnoreCase);
-        var fileStates = new Dictionary<string, LogCheckpoint.FileState>(
-            checkpoint.FileStates,
-            StringComparer.OrdinalIgnoreCase);
-        var unreadableExistingFiles = new HashSet<string>(
-            checkpoint.UnreadableExistingFiles,
-            StringComparer.OrdinalIgnoreCase);
-        var pendingRotatedCarryBackups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        using var files = new LogScanState(source, checkpoint);
+        using var wakeup = new LogWakeup(source, process);
         var recentExcerpt = new Queue<LogExcerptEntry>();
         var evidenceExcerpt = new Queue<LogExcerptEntry>();
         var criticalExcerpt = new Queue<LogExcerptEntry>();
+        if (progress is RunProgress runProgress)
+            runProgress.UseMonitorExcerpt(() => recentExcerpt.Select(static entry => entry.Text).ToArray());
         var startedWorkItems = new HashSet<string>(StringComparer.Ordinal);
         var succeededWorkItems = new HashSet<string>(StringComparer.Ordinal);
         var failedWorkItems = new HashSet<string>(StringComparer.Ordinal);
@@ -134,6 +142,7 @@ public sealed class LogMonitor
         }
         var lastActivityTimestamp = monitorStartTimestamp;
         var lastActivityInitialElapsed = initialElapsed;
+        var lastVerification = monitorStartTimestamp;
         long nextLogLineSequence = 0;
 
         void ProcessLine(string line)
@@ -163,20 +172,19 @@ public sealed class LogMonitor
             AddWorkItem(failedWorkItems, observation.FailedWorkItemId);
         }
 
+        Action<string> processLine = ProcessLine;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var scan = ReadNewLines(
-                source,
-                offsets,
-                carries,
-                decodeStates,
-                fileStates,
-                unreadableExistingFiles,
-                pendingRotatedCarryBackups,
-                cancellationToken,
-                ProcessLine);
+            var scanTimestamp = Stopwatch.GetTimestamp();
+            var firstScan = files.Generation == 0;
+            var verificationDue = files.Generation == 1
+                || Stopwatch.GetElapsedTime(lastVerification, scanTimestamp) >= VerificationInterval;
+            var forceVerification = firstScan || wakeup.PrepareScan(verificationDue);
+            if (forceVerification) lastVerification = scanTimestamp;
+
+            var scan = ReadNewLines(source, files, wakeup, forceVerification, cancellationToken, processLine);
             cancellationToken.ThrowIfCancellationRequested();
             logReadFailed = scan.ReadFailed;
             if (scan.BytesRead > 0)
@@ -196,17 +204,8 @@ public sealed class LogMonitor
 
             if (hasExited())
             {
-                var finalScan = ReadNewLines(
-                    source,
-                    offsets,
-                    carries,
-                    decodeStates,
-                    fileStates,
-                    unreadableExistingFiles,
-                    pendingRotatedCarryBackups,
-                    cancellationToken,
-                    ProcessLine,
-                    flushCarries: true);
+                var finalScan = ReadNewLines(source, files, wakeup, forceVerification: true, cancellationToken,
+                    processLine, flushCarries: true);
                 cancellationToken.ThrowIfCancellationRequested();
                 logReadFailed = finalScan.ReadFailed;
 
@@ -276,7 +275,13 @@ public sealed class LogMonitor
                     CreateExcerpt());
             }
 
-            await Task.Delay(_pollInterval, cancellationToken).ConfigureAwait(false);
+            // Arm after the first scan and verify on the first wake to cover writes before arming.
+            if (firstScan) wakeup.EnsureArmed();
+            var probeOpenWriter = files.SingleFile is not null && files.Files.Count != 0;
+            var waitInterval = (firstScan || probeOpenWriter || scan.HasDeferredCheck)
+                && _pollInterval > OpenWriterProbeInterval
+                ? OpenWriterProbeInterval : _pollInterval;
+            await wakeup.WaitAsync(waitInterval, cancellationToken).ConfigureAwait(false);
         }
 
         bool AllStartedWorkItemsHaveTerminalState() => startedWorkItems.Count > 0
@@ -345,283 +350,336 @@ public sealed class LogMonitor
 
     private static LogReadResult ReadNewLines(
         LogSource source,
-        IDictionary<string, long> offsets,
-        IDictionary<string, string> carries,
-        IDictionary<string, Utf8FileDecodeState> decodeStates,
-        IDictionary<string, LogCheckpoint.FileState> fileStates,
-        HashSet<string> unreadableExistingFiles,
-        IDictionary<string, string> pendingRotatedCarryBackups,
+        LogScanState scan,
+        LogWakeup wakeup,
+        bool forceVerification,
         CancellationToken cancellationToken,
         Action<string> processLine,
         bool flushCarries = false)
     {
         long totalBytes = 0;
-        var files = EnumerateLogFiles(source, out var enumerationFailed);
+        var directoryFound = scan.SingleFile is { } singleFile
+            ? StatSingleFile(singleFile, scan.Files, out var enumerationFailed)
+            : EnumerateLogFiles(source, scan.Files, out enumerationFailed, scan.GetLogFile);
+        if (!directoryFound) wakeup.DirectoryMissing();
         var readFailed = enumerationFailed;
-        var activeFiles = files.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var byteBuffer = new byte[ReadBufferCharacters];
-        var characterBuffer = new char[ReadBufferCharacters];
+        var hasDeferredCheck = enumerationFailed;
+        var cursors = scan.Cursors;
+        var carries = scan.Carries;
+        var decodeStates = scan.DecodeStates;
+        var byteBuffer = scan.ByteBuffer;
+        var characterBuffer = scan.CharacterBuffer;
+        var generation = ++scan.Generation;
 
-        foreach (var file in files)
+        scan.UpdateFileOrder(source.FollowRotatedFiles ? RotatedFileOrder : FileOrder);
+        foreach (var index in scan.FileOrder)
         {
+            var entry = scan.Files[index];
             cancellationToken.ThrowIfCancellationRequested();
+            var file = entry.Path;
+            if (!cursors.TryGetValue(file, out var cursor))
+            {
+                cursor = new FileCursor(file);
+                cursors.Add(file, cursor);
+            }
+            cursor.SeenInScan = generation;
+            cursor.MissingSinceTimestamp = 0;
+            if (!forceVerification && !flushCarries && cursor.Metadata == entry.Metadata && !wakeup.Changed(file))
+            {
+                continue;
+            }
+
+            cursor.Metadata = entry.Metadata;
             try
             {
                 using var stream = OpenLogFile(file);
-                if (unreadableExistingFiles.Contains(file))
+                if (cursor.UnreadableAtCapture)
                 {
-                    var baselineOffset = stream.Length;
-                    var baselineState = CaptureFileState(stream, baselineOffset);
-                    offsets[file] = baselineOffset;
-                    fileStates[file] = baselineState;
-                    unreadableExistingFiles.Remove(file);
+                    SetBaseline(cursor, stream);
+                    cursor.UnreadableAtCapture = false;
                     continue;
                 }
 
-                var inheritedCarry = string.Empty;
+                string? inheritedCarry = null;
                 Utf8FileDecodeState? inheritedDecodeState = null;
                 LogCheckpoint.FileState? inheritedFileState = null;
-                var inheritedFromRotatedSource = false;
+                FileCursor? rotatedSource = null;
                 string? rotatedSourcePath = null;
-                string? previousCarryBackupPath = null;
                 string? consumedCarryBackupPath = null;
                 long offset;
-                if (source.FollowRotatedFiles
-                    && !offsets.ContainsKey(file)
-                    && TryGetRotatedSourcePath(file, out var candidateRotatedSourcePath))
+                if (source.FollowRotatedFiles && cursor.Offset is null
+                    && TryGetRotatedSourcePath(file, out var candidateRotatedSourcePath)
+                    && cursors.TryGetValue(candidateRotatedSourcePath, out var sourceCursor))
                 {
-                    if (unreadableExistingFiles.Contains(candidateRotatedSourcePath))
+                    if (sourceCursor.UnreadableAtCapture && cursor.PendingSourceState is null)
                     {
-                        var baselineOffset = stream.Length;
-                        var baselineState = CaptureFileState(stream, baselineOffset);
-                        offsets[file] = baselineOffset;
-                        fileStates[file] = baselineState;
+                        SetBaseline(cursor, stream);
                         continue;
                     }
 
-                    if (offsets.TryGetValue(candidateRotatedSourcePath, out var sourceOffset))
+                    var candidateOffset = cursor.PendingSourceOffset ?? sourceCursor.Offset;
+                    var candidateState = cursor.PendingSourceState ?? sourceCursor.State;
+                    offset = candidateOffset ?? 0;
+                    if (candidateOffset.HasValue)
                     {
-                        fileStates.TryGetValue(candidateRotatedSourcePath, out var sourceFileState);
-                        if (sourceFileState is not null && stream.Length >= sourceOffset
-                            && IsContinuous(stream, sourceOffset, sourceFileState, compareIdentity: false))
+                        inheritedFileState = candidateState;
+                        var length = stream.Length;
+                        if (inheritedFileState is not null && length < offset && !flushCarries)
                         {
-                            inheritedFromRotatedSource = true;
-                            rotatedSourcePath = candidateRotatedSourcePath;
-                            offset = sourceOffset;
-                            inheritedFileState = sourceFileState;
-                            if (pendingRotatedCarryBackups.TryGetValue(candidateRotatedSourcePath, out var priorBackup))
+                            // A copy may still be in progress. Snapshot the source continuity state and retry shortly.
+                            cursor.PendingSourceOffset ??= candidateOffset;
+                            cursor.PendingSourceState ??= inheritedFileState;
+                            cursor.Metadata = null;
+                            hasDeferredCheck = true;
+                            continue;
+                        }
+
+                        cursor.PendingSourceOffset = null;
+                        cursor.PendingSourceState = null;
+
+                        if (inheritedFileState is null || length < offset
+                            || !IsContinuous(stream, offset, inheritedFileState, compareIdentity: false))
+                        {
+                            // Active log may have been replaced while this backup was still being copied/locked.
+                            if (sourceCursor.PreviousOffset is { } prevOffset
+                                && sourceCursor.PreviousState is { } prevState
+                                && length >= prevOffset
+                                && IsContinuous(stream, prevOffset, prevState, compareIdentity: false))
                             {
-                                previousCarryBackupPath = priorBackup;
-                                if (carries.TryGetValue(priorBackup, out var priorCarry))
-                                {
-                                    inheritedCarry = priorCarry;
-                                }
-                                if (decodeStates.TryGetValue(priorBackup, out var priorDecodeState))
-                                {
-                                    inheritedDecodeState = priorDecodeState;
-                                }
+                                offset = prevOffset;
+                                inheritedFileState = prevState;
+                                rotatedSource = null;
+                                rotatedSourcePath = candidateRotatedSourcePath;
                             }
                             else
                             {
-                                if (carries.TryGetValue(candidateRotatedSourcePath, out var sourceCarry))
-                                {
-                                    inheritedCarry = sourceCarry;
-                                }
-                                if (decodeStates.TryGetValue(candidateRotatedSourcePath, out var sourceDecodeState))
-                                {
-                                    inheritedDecodeState = sourceDecodeState;
-                                }
+                                // A non-continuous backup may contain pre-launch evidence.
+                                SetBaseline(cursor, stream);
+                                continue;
                             }
                         }
                         else
                         {
-                            // A non-continuous backup cannot be proven free of pre-launch evidence,
-                            // and must neither import pre-launch lines nor reset the active log cursor.
-                            var baselineOffset = stream.Length;
-                            var baselineState = CaptureFileState(stream, baselineOffset);
-                            offsets[file] = baselineOffset;
-                            fileStates[file] = baselineState;
-                            continue;
+                            rotatedSource = ReferenceEquals(sourceCursor.State, inheritedFileState) ? sourceCursor : null;
+                            rotatedSourcePath = candidateRotatedSourcePath;
+                            var carryPath = sourceCursor.PendingCarryBackupPath ?? candidateRotatedSourcePath;
+                            carries.TryGetValue(carryPath, out inheritedCarry);
+                            decodeStates.TryGetValue(carryPath, out inheritedDecodeState);
                         }
-                    }
-                    else
-                    {
-                        offset = 0;
                     }
                 }
                 else
                 {
-                    offset = offsets.TryGetValue(file, out var knownOffset) ? knownOffset : 0;
-                    fileStates.TryGetValue(file, out inheritedFileState);
+                    offset = cursor.Offset ?? 0;
+                    inheritedFileState = cursor.State;
                     if (inheritedFileState is null && stream.Length < offset)
                     {
                         // A length-only checkpoint cannot prove continuity across a truncation.
-                        var baselineOffset = stream.Length;
-                        var baselineState = CaptureFileState(stream, baselineOffset);
-                        offsets[file] = baselineOffset;
-                        fileStates[file] = baselineState;
+                        SetBaseline(cursor, stream);
                         continue;
                     }
 
                     if (stream.Length < offset
                         || !IsContinuous(stream, offset, inheritedFileState, compareIdentity: true))
                     {
-                        // Active file was truncated or replaced; leave any pending rotated carry
-                        // with the backup file and start fresh from byte 0.
-                        pendingRotatedCarryBackups.Remove(file);
+                        // If a rotated backup grew past the active file's length while the active file
+                        // itself is still completely untouched at its pre-backup offset, do not treat
+                        // the untouched active file as truncated or re-read its pre-launch prefix.
+                        if (cursor.PreBackupOffset is { } preBackupOffset
+                            && cursor.PreBackupState is { } preBackupState
+                            && stream.Length == preBackupOffset
+                            && IsContinuous(stream, preBackupOffset, preBackupState, compareIdentity: true))
+                        {
+                            continue;
+                        }
+
+                        // Preserve pre-replacement continuity state so a backup copied right before replacement can still match.
+                        if (source.FollowRotatedFiles && inheritedFileState is not null)
+                        {
+                            cursor.PreviousOffset = offset;
+                            cursor.PreviousState = inheritedFileState;
+                        }
+
+                        // Keep any pending rotated carry with its backup and start the active file fresh.
+                        cursor.PendingCarryBackupPath = null;
+                        cursor.PreBackupOffset = null;
+                        cursor.PreBackupState = null;
                         offset = 0;
-                        inheritedCarry = string.Empty;
-                        inheritedDecodeState = null;
+                        inheritedFileState = null;
                         carries.Remove(file);
                         decodeStates.Remove(file);
-                        fileStates.Remove(file);
-                    }
-                    else if (pendingRotatedCarryBackups.TryGetValue(file, out var sourceBackupPath))
-                    {
-                        // Active file has not been truncated after a continuous copy-backup:
-                        // hand over the backup's partial line / UTF-8 decoder state so subsequent
-                        // writes to the active file complete without losing or duplicating prefixes.
-                        consumedCarryBackupPath = sourceBackupPath;
-                        if (carries.TryGetValue(sourceBackupPath, out var backupCarry))
-                        {
-                            inheritedCarry = backupCarry;
-                        }
-                        if (decodeStates.TryGetValue(sourceBackupPath, out var backupDecodeState))
-                        {
-                            inheritedDecodeState = backupDecodeState;
-                        }
+                        cursor.State = null;
                     }
                     else
                     {
-                        if (carries.TryGetValue(file, out var carry))
-                        {
-                            inheritedCarry = carry;
-                        }
-                        if (decodeStates.TryGetValue(file, out var knownDecodeState))
-                        {
-                            inheritedDecodeState = knownDecodeState;
-                        }
+                        consumedCarryBackupPath = cursor.PendingCarryBackupPath;
+                        var carryPath = consumedCarryBackupPath ?? file;
+                        carries.TryGetValue(carryPath, out inheritedCarry);
+                        decodeStates.TryGetValue(carryPath, out inheritedDecodeState);
                     }
                 }
 
-                var decodeState = inheritedDecodeState
-                    ?? new Utf8FileDecodeState(stripLeadingBom: offset == 0);
-                stream.Seek(offset, SeekOrigin.Begin);
-                var builder = new StringBuilder(inheritedCarry);
-                while (true)
+                var newOffset = offset;
+                var decodeState = inheritedDecodeState;
+                StringBuilder? builder = null;
+                if (stream.Length > offset)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var bytesRead = stream.Read(byteBuffer, 0, byteBuffer.Length);
-                    if (bytesRead == 0)
+                    decodeState ??= new Utf8FileDecodeState(stripLeadingBom: offset == 0);
+                    stream.Seek(offset, SeekOrigin.Begin);
+                    if (!string.IsNullOrEmpty(inheritedCarry)) builder = new StringBuilder(inheritedCarry);
+                    while (true)
                     {
-                        break;
-                    }
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var bytesRead = stream.Read(byteBuffer, 0, ReadBufferSize);
+                        if (bytesRead == 0) break;
 
-                    var bytesConsumed = 0;
-                    while (bytesConsumed < bytesRead)
-                    {
-                        decodeState.Decoder.Convert(
-                            byteBuffer,
-                            bytesConsumed,
-                            bytesRead - bytesConsumed,
-                            characterBuffer,
-                            0,
-                            characterBuffer.Length,
-                            flush: false,
-                            out var bytesUsed,
-                            out var charactersUsed,
-                            out _);
-                        bytesConsumed += bytesUsed;
-                        AppendDecodedCharacters(
-                            characterBuffer,
-                            charactersUsed,
-                            decodeState,
-                            builder,
-                            processLine);
+                        var bytesConsumed = 0;
+                        while (bytesConsumed < bytesRead)
+                        {
+                            decodeState.Decoder.Convert(
+                                byteBuffer, bytesConsumed, bytesRead - bytesConsumed,
+                                characterBuffer, 0, ReadBufferSize, flush: false,
+                                out var bytesUsed, out var charactersUsed, out _);
+                            bytesConsumed += bytesUsed;
+                            AppendDecodedCharacters(characterBuffer, charactersUsed, decodeState, ref builder, processLine);
+                        }
                     }
+                    newOffset = stream.Position;
                 }
 
-                var newOffset = stream.Position;
                 if (consumedCarryBackupPath is not null && newOffset == offset && !flushCarries)
                 {
                     continue;
                 }
 
-                var newFileState = CaptureFileState(stream, newOffset);
-                offsets[file] = newOffset;
-                fileStates[file] = newFileState;
-                decodeStates[file] = decodeState;
-                carries[file] = builder.ToString();
+                var newFileState = newOffset == offset && rotatedSource is null && inheritedFileState is not null
+                    ? inheritedFileState
+                    : CaptureFileState(stream, newOffset);
+                cursor.Offset = newOffset;
+                cursor.State = newFileState;
+                if (decodeState is not null) decodeStates[file] = decodeState;
+                carries[file] = builder?.ToString() ?? inheritedCarry ?? string.Empty;
                 totalBytes += Math.Max(0, newOffset - offset);
 
                 if (consumedCarryBackupPath is not null)
                 {
-                    pendingRotatedCarryBackups.Remove(file);
+                    cursor.PendingCarryBackupPath = null;
                     carries[consumedCarryBackupPath] = string.Empty;
                     decodeStates.Remove(consumedCarryBackupPath);
                 }
 
-                if (inheritedFromRotatedSource && rotatedSourcePath is not null)
+                if (rotatedSource is not null && rotatedSourcePath is not null)
                 {
-                    if (previousCarryBackupPath is not null)
+                    if (rotatedSource.PendingCarryBackupPath is { } previousBackup)
                     {
-                        carries[previousCarryBackupPath] = string.Empty;
-                        decodeStates.Remove(previousCarryBackupPath);
+                        carries[previousBackup] = string.Empty;
+                        decodeStates.Remove(previousBackup);
                     }
 
-                    // Advance the active log cursor to the backup's consumed end while keeping its file identity.
-                    // If the active file has not been truncated yet, it stays continuous and takes over any
-                    // partial line / UTF-8 decoder state on its next check; once truncated or replaced, it resets to 0.
-                    offsets[rotatedSourcePath] = newOffset;
-                    fileStates[rotatedSourcePath] = new LogCheckpoint.FileState(
-                        newOffset,
-                        inheritedFileState?.Identity,
+                    // A continuous copy advances the source cursor while keeping the source file's identity.
+                    if (newOffset > offset && inheritedFileState is not null)
+                    {
+                        rotatedSource.PreBackupOffset = offset;
+                        rotatedSource.PreBackupState = inheritedFileState;
+                    }
+                    rotatedSource.Offset = newOffset;
+                    rotatedSource.State = new LogCheckpoint.FileState(newOffset, inheritedFileState?.Identity,
                         newFileState.ContinuityWindow);
+                    rotatedSource.Metadata = null;
                     carries.Remove(rotatedSourcePath);
                     decodeStates.Remove(rotatedSourcePath);
-                    pendingRotatedCarryBackups[rotatedSourcePath] = file;
+                    rotatedSource.PendingCarryBackupPath = file;
                 }
             }
             catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
             {
                 // Tool-side cleanup may remove a file after enumeration.
+                cursor.Metadata = null;
             }
-            catch (IOException)
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
+                cursor.Metadata = null;
                 readFailed = true;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                readFailed = true;
+                hasDeferredCheck = true;
             }
         }
 
-        // Flush after scanning all files so the active file can first complete a backup's tail.
-        foreach (var file in carries.Keys.Where(file => flushCarries
-                     || (!source.FollowRotatedFiles && !enumerationFailed && !activeFiles.Contains(file))).ToArray())
+        // Flush after scanning all files so the active file can first complete its backup's tail.
+        var paths = scan.ScratchPaths;
+        var removeMissingFiles = !source.FollowRotatedFiles && !enumerationFailed && cursors.Count != scan.Files.Count;
+        if (removeMissingFiles)
         {
-            var builder = new StringBuilder(carries[file]);
-            if (decodeStates.TryGetValue(file, out var decodeState))
+            var missingCheckTimestamp = flushCarries ? 0 : Stopwatch.GetTimestamp();
+            foreach (var (file, cursor) in cursors)
+            {
+                if (cursor.SeenInScan == generation) continue;
+                if (flushCarries)
+                {
+                    paths.Add(file);
+                }
+                else if (cursor.MissingSinceTimestamp == 0)
+                {
+                    cursor.MissingSinceTimestamp = missingCheckTimestamp;
+                }
+                else if (Stopwatch.GetElapsedTime(cursor.MissingSinceTimestamp, missingCheckTimestamp) >= MissingFileFlushGrace)
+                {
+                    paths.Add(file);
+                }
+            }
+        }
+
+        if (flushCarries)
+        {
+            foreach (var (file, carry) in carries)
+            {
+                FlushCarry(file, carry);
+            }
+        }
+        else if (paths.Count > 0)
+        {
+            foreach (var file in paths)
+            {
+                if (carries.TryGetValue(file, out var carry))
+                {
+                    FlushCarry(file, carry);
+                }
+            }
+        }
+
+        if (paths.Count > 0)
+        {
+            foreach (var file in paths)
+            {
+                cursors.Remove(file);
+                carries.Remove(file);
+                decodeStates.Remove(file);
+            }
+            paths.Clear();
+        }
+
+        void FlushCarry(string file, string carry)
+        {
+            decodeStates.TryGetValue(file, out var decodeState);
+            if (carry.Length == 0 && decodeState is null) return;
+            var builder = carry.Length > 0 ? new StringBuilder(carry) : null;
+            if (decodeState is not null)
             {
                 decodeState.Decoder.Convert(
-                    Array.Empty<byte>(), 0, 0, characterBuffer, 0, characterBuffer.Length,
+                    Array.Empty<byte>(), 0, 0, characterBuffer, 0, ReadBufferSize,
                     flush: true, out _, out var charactersUsed, out _);
-                AppendDecodedCharacters(characterBuffer, charactersUsed, decodeState, builder, processLine);
+                AppendDecodedCharacters(characterBuffer, charactersUsed, decodeState, ref builder, processLine);
             }
-            EmitLine(builder, processLine, retainOverlap: false);
-            carries[file] = string.Empty;
+            if (builder is not null) EmitLine(builder, processLine, retainOverlap: false);
         }
 
-        if (!source.FollowRotatedFiles && !enumerationFailed)
-        {
-            unreadableExistingFiles.RemoveWhere(file => !activeFiles.Contains(file));
-            RemoveMissingFiles(offsets, activeFiles);
-            RemoveMissingFiles(carries, activeFiles);
-            RemoveMissingFiles(decodeStates, activeFiles);
-            RemoveMissingFiles(fileStates, activeFiles);
-        }
+        return new LogReadResult(totalBytes, readFailed, hasDeferredCheck);
+    }
 
-        return new LogReadResult(totalBytes, readFailed);
+    private static void SetBaseline(FileCursor cursor, FileStream stream)
+    {
+        var offset = stream.Length;
+        cursor.Offset = offset;
+        cursor.State = CaptureFileState(stream, offset);
     }
 
     private static FileStream OpenLogFile(string file) =>
@@ -640,26 +698,33 @@ public sealed class LogMonitor
 
         // MaaFramework copies its backup before truncating the active file. The copied
         // prefix must still match, but its file identity is expected to be different.
-        var identity = compareIdentity ? GetFileIdentity(stream.SafeFileHandle) : null;
-        return previousState.Offset == offset
-            && (previousState.Identity is null || identity is null || previousState.Identity == identity)
-            && previousState.ContinuityWindow.AsSpan().SequenceEqual(ReadContinuityWindow(stream, offset));
+        if (previousState.Offset != offset) return false;
+        var identity = compareIdentity && previousState.Identity is not null
+            ? GetFileIdentity(stream.SafeFileHandle)
+            : null;
+        if (identity is not null && previousState.Identity != identity) return false;
+
+        Span<byte> window = stackalloc byte[ContinuityWindowBytes];
+        window = window[..(int)Math.Min(offset, ContinuityWindowBytes)];
+        ReadContinuityWindow(stream, offset, window);
+        return previousState.ContinuityWindow.AsSpan().SequenceEqual(window);
     }
 
-    private static LogCheckpoint.FileState CaptureFileState(FileStream stream, long offset) =>
-        new(offset, GetFileIdentity(stream.SafeFileHandle), ReadContinuityWindow(stream, offset));
-
-    private static byte[] ReadContinuityWindow(FileStream stream, long offset)
+    private static LogCheckpoint.FileState CaptureFileState(FileStream stream, long offset)
     {
-        var count = (int)Math.Min(offset, ContinuityWindowBytes);
-        var window = new byte[count];
+        var window = new byte[(int)Math.Min(offset, ContinuityWindowBytes)];
+        ReadContinuityWindow(stream, offset, window);
+        return new LogCheckpoint.FileState(offset, GetFileIdentity(stream.SafeFileHandle), window);
+    }
+
+    private static void ReadContinuityWindow(FileStream stream, long offset, Span<byte> window)
+    {
+        if (window.IsEmpty) return;
+        var handle = stream.SafeFileHandle;
         var bytesRead = 0;
-        while (bytesRead < count)
+        while (bytesRead < window.Length)
         {
-            var read = RandomAccess.Read(
-                stream.SafeFileHandle,
-                window.AsSpan(bytesRead),
-                offset - count + bytesRead);
+            var read = RandomAccess.Read(handle, window[bytesRead..], offset - window.Length + bytesRead);
             if (read == 0)
             {
                 throw new EndOfStreamException();
@@ -667,12 +732,11 @@ public sealed class LogMonitor
 
             bytesRead += read;
         }
-        return window;
     }
 
     private static LogCheckpoint.FileIdentity? GetFileIdentity(SafeFileHandle handle)
     {
-        if (!GetFileInformationByHandle(handle, out var information))
+        if (!OperatingSystem.IsWindows() || !GetFileInformationByHandle(handle, out var information))
         {
             return null;
         }
@@ -686,7 +750,7 @@ public sealed class LogMonitor
         char[] characters,
         int count,
         Utf8FileDecodeState decodeState,
-        StringBuilder builder,
+        ref StringBuilder? builder,
         Action<string> processLine)
     {
         var start = 0;
@@ -699,21 +763,33 @@ public sealed class LogMonitor
             }
         }
 
-        for (var index = start; index < count; index++)
+        var remaining = characters.AsSpan(start, count - start);
+        while (!remaining.IsEmpty)
         {
-            var character = characters[index];
-            if (character == '\n')
+            var separator = remaining.IndexOf('\n');
+            var line = separator < 0 ? remaining : remaining[..separator];
+            if (separator >= 0 && (builder is null || builder.Length == 0) && line.Length < MaxBufferedLineCharacters)
             {
-                EmitLine(builder, processLine, retainOverlap: false);
+                if (!line.IsEmpty && line[^1] == '\r') line = line[..^1];
+                if (!line.IsWhiteSpace()) processLine(line.ToString());
             }
             else
             {
-                builder.Append(character);
-                if (builder.Length >= MaxBufferedLineCharacters)
+                builder ??= new StringBuilder();
+                var available = MaxBufferedLineCharacters - builder.Length;
+                while (line.Length >= available)
                 {
+                    builder.Append(line[..available]);
                     EmitLine(builder, processLine, retainOverlap: true);
+                    line = line[available..];
+                    available = MaxBufferedLineCharacters - builder.Length;
                 }
+                builder.Append(line);
+                if (separator >= 0) EmitLine(builder, processLine, retainOverlap: false);
             }
+
+            if (separator < 0) break;
+            remaining = remaining[(separator + 1)..];
         }
     }
 
@@ -747,47 +823,99 @@ public sealed class LogMonitor
         }
     }
 
-    private static void RemoveMissingFiles<T>(IDictionary<string, T> values, ISet<string> activeFiles)
+    private static bool EnumerateLogFiles(
+        LogSource source,
+        List<LogFile> files,
+        out bool readFailed,
+        FileSystemEnumerable<LogFile>.FindTransform? transform = null)
     {
-        foreach (var file in values.Keys.Where(file => !activeFiles.Contains(file)).ToArray())
-        {
-            values.Remove(file);
-        }
-    }
-
-    private static string[] EnumerateLogFiles(LogSource source, out bool readFailed)
-    {
+        files.Clear();
         readFailed = false;
         try
         {
-            return Directory.EnumerateFiles(
-                    source.DirectoryPath,
-                    source.SearchPattern,
-                    source.IncludeSubdirectories ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly)
-                .OrderBy(path => Path.GetDirectoryName(path), StringComparer.OrdinalIgnoreCase)
-                .ThenBy(path => source.FollowRotatedFiles && IsRotatedFile(path) ? 0 : 1)
-                .ThenBy(path => Path.GetFileName(path), StringComparer.OrdinalIgnoreCase)
-                .ToArray();
+            var pattern = FileSystemName.TranslateWin32Expression(Path.GetFileName(source.SearchPattern));
+            var directory = Path.Combine(source.DirectoryPath, Path.GetDirectoryName(source.SearchPattern) ?? string.Empty);
+            var paths = new FileSystemEnumerable<LogFile>(directory,
+                transform ?? CreateLogFile,
+                new EnumerationOptions
+                {
+                    RecurseSubdirectories = source.IncludeSubdirectories,
+                    IgnoreInaccessible = false,
+                    AttributesToSkip = 0,
+                    BufferSize = ReadBufferSize
+                })
+            {
+                ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory
+                    && FileSystemName.MatchesWin32Expression(pattern, entry.FileName, OperatingSystem.IsWindows())
+            };
+            foreach (var file in paths) files.Add(file);
+            if (transform is null && files.Count > 1) files.Sort(source.FollowRotatedFiles ? RotatedFileOrder : FileOrder);
+            return true;
         }
         catch (DirectoryNotFoundException)
         {
             // A tool may create its log directory on startup or remove it on exit.
-            return Array.Empty<string>();
+            files.Clear();
+            return false;
         }
         catch (IOException)
         {
             readFailed = true;
-            return Array.Empty<string>();
         }
         catch (UnauthorizedAccessException)
         {
             readFailed = true;
-            return Array.Empty<string>();
         }
+        files.Clear();
+        return true;
     }
 
-    private static bool IsRotatedFile(string path) =>
-        Path.GetFileName(path).Contains(".bak.", StringComparison.OrdinalIgnoreCase);
+    private static LogFile CreateLogFile(ref FileSystemEntry entry) =>
+        new(entry.ToSpecifiedFullPath(), ReadFileMetadata(ref entry));
+
+    private static FileMetadata ReadFileMetadata(ref FileSystemEntry entry) =>
+        new(entry.Length, entry.LastWriteTimeUtc, entry.CreationTimeUtc);
+
+    private static bool StatSingleFile(FileInfo file, List<LogFile> files, out bool readFailed)
+    {
+        files.Clear();
+        readFailed = false;
+        try
+        {
+            // NTFS can defer directory-entry updates and watcher notifications until an open writer closes.
+            // Query the exact path directly when the whole source is one known file.
+            file.Refresh();
+            var length = file.Length;
+            files.Add(new LogFile(file.ToString(), new FileMetadata(length, file.LastWriteTimeUtc, file.CreationTimeUtc)));
+        }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { return false; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            readFailed = true;
+        }
+        return true;
+    }
+
+    private static readonly Comparison<LogFile> FileOrder = static (left, right) => CompareFiles(left, right, false);
+    private static readonly Comparison<LogFile> RotatedFileOrder = static (left, right) => CompareFiles(left, right, true);
+
+    private static int CompareFiles(LogFile left, LogFile right, bool followRotatedFiles)
+    {
+        var comparison = Path.GetDirectoryName(left.Path.AsSpan())
+            .CompareTo(Path.GetDirectoryName(right.Path.AsSpan()), StringComparison.OrdinalIgnoreCase);
+        if (comparison != 0) return comparison;
+
+        var leftName = Path.GetFileName(left.Path.AsSpan());
+        var rightName = Path.GetFileName(right.Path.AsSpan());
+        if (followRotatedFiles)
+        {
+            comparison = rightName.Contains(".bak.", StringComparison.OrdinalIgnoreCase)
+                .CompareTo(leftName.Contains(".bak.", StringComparison.OrdinalIgnoreCase));
+            if (comparison != 0) return comparison;
+        }
+        return leftName.CompareTo(rightName, StringComparison.OrdinalIgnoreCase);
+    }
 
     private static bool TryGetRotatedSourcePath(string path, out string sourcePath)
     {
@@ -904,13 +1032,288 @@ public sealed class LogMonitor
         public uint FileIndexLow;
     }
 
-    private sealed record LogExcerptEntry(long Sequence, string Text);
+    private readonly record struct LogExcerptEntry(long Sequence, string Text);
 
-    private sealed record LogReadResult(long BytesRead, bool ReadFailed);
+    internal sealed class RunProgress(Action<string> report) : IProgress<string>
+    {
+        private readonly object _gate = new();
+        private Queue<string>? _fallback;
+        private Func<IReadOnlyList<string>>? _monitorExcerpt;
+
+        public void UseMonitorExcerpt(Func<IReadOnlyList<string>> getExcerpt) => _monitorExcerpt = getExcerpt;
+
+        public void Report(string line)
+        {
+            if (_monitorExcerpt is null)
+            {
+                lock (_gate)
+                {
+                    var fallback = _fallback ??= new Queue<string>(MaxExcerptLines);
+                    if (fallback.Count == MaxExcerptLines) fallback.Dequeue();
+                    fallback.Enqueue(CreateExcerptEntry(0, line).Text);
+                }
+            }
+            report(line);
+        }
+
+        public IReadOnlyList<string> GetFallbackExcerpt()
+        {
+            if (_monitorExcerpt is { } getExcerpt) return getExcerpt();
+            lock (_gate) return _fallback?.ToArray() ?? [];
+        }
+    }
+
+    private readonly record struct LogReadResult(long BytesRead, bool ReadFailed, bool HasDeferredCheck);
+
+    private readonly record struct LogFile(string Path, FileMetadata Metadata);
+
+    private readonly record struct FileMetadata(long Length, DateTimeOffset LastWriteTimeUtc, DateTimeOffset CreationTimeUtc);
+
+    private sealed class FileCursor(string path)
+    {
+        public string Path { get; } = path;
+        public long? Offset { get; set; }
+        public LogCheckpoint.FileState? State { get; set; }
+        public FileMetadata? Metadata { get; set; }
+        public int SeenInScan { get; set; }
+        public long MissingSinceTimestamp { get; set; }
+        public bool UnreadableAtCapture { get; set; }
+        public string? PendingCarryBackupPath { get; set; }
+        public long? PendingSourceOffset { get; set; }
+        public LogCheckpoint.FileState? PendingSourceState { get; set; }
+        public long? PreviousOffset { get; set; }
+        public LogCheckpoint.FileState? PreviousState { get; set; }
+        public long? PreBackupOffset { get; set; }
+        public LogCheckpoint.FileState? PreBackupState { get; set; }
+    }
+
+    private sealed class LogScanState : IDisposable
+    {
+        private readonly List<string> _previousPaths = [];
+        private readonly bool _fullyQualified;
+
+        public LogScanState(LogSource source, LogCheckpoint checkpoint)
+        {
+            _fullyQualified = Path.IsPathFullyQualified(source.DirectoryPath);
+            GetLogFile = ResolveLogFile;
+            if (OperatingSystem.IsWindows() && source.GetSingleFilePath() is { } path)
+                SingleFile = new FileInfo(path);
+            foreach (var (file, offset) in checkpoint.Offsets)
+            {
+                checkpoint.FileStates.TryGetValue(file, out var state);
+                Cursors.Add(file, new FileCursor(file) { Offset = offset, State = state });
+            }
+            foreach (var file in checkpoint.UnreadableExistingFiles)
+            {
+                if (Cursors.TryGetValue(file, out var cursor)) cursor.UnreadableAtCapture = true;
+                else Cursors.Add(file, new FileCursor(file) { UnreadableAtCapture = true });
+            }
+        }
+
+        public Dictionary<string, FileCursor> Cursors { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public FileInfo? SingleFile { get; }
+        public FileSystemEnumerable<LogFile>.FindTransform GetLogFile { get; }
+        public Dictionary<string, string> Carries { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, Utf8FileDecodeState> DecodeStates { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<LogFile> Files { get; } = [];
+        public List<int> FileOrder { get; } = [];
+        public List<string> ScratchPaths { get; } = [];
+        public byte[] ByteBuffer { get; } = ArrayPool<byte>.Shared.Rent(ReadBufferSize);
+        public char[] CharacterBuffer { get; } = ArrayPool<char>.Shared.Rent(ReadBufferSize);
+        public int Generation { get; set; }
+
+        private LogFile ResolveLogFile(ref FileSystemEntry entry)
+        {
+            if (_fullyQualified)
+            {
+                Span<char> path = stackalloc char[512];
+                if (Path.TryJoin(entry.Directory, entry.FileName, path, out var length)
+                    && Cursors.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(path[..length], out var cursor))
+                {
+                    return new LogFile(cursor.Path, ReadFileMetadata(ref entry));
+                }
+            }
+            return CreateLogFile(ref entry);
+        }
+
+        public void UpdateFileOrder(Comparison<LogFile> compare)
+        {
+            if (_previousPaths.Count == Files.Count)
+            {
+                var index = 0;
+                while (index < Files.Count && ReferenceEquals(_previousPaths[index], Files[index].Path)) index++;
+                if (index == Files.Count) return;
+            }
+
+            _previousPaths.Clear();
+            FileOrder.Clear();
+            for (var index = 0; index < Files.Count; index++)
+            {
+                _previousPaths.Add(Files[index].Path);
+                FileOrder.Add(index);
+            }
+            if (FileOrder.Count > 1)
+            {
+                FileOrder.Sort((left, right) =>
+                {
+                    var order = compare(Files[left], Files[right]);
+                    return order != 0 ? order : left.CompareTo(right);
+                });
+            }
+        }
+
+        public void Dispose()
+        {
+            ArrayPool<byte>.Shared.Return(ByteBuffer);
+            ArrayPool<char>.Shared.Return(CharacterBuffer);
+        }
+    }
+
+    private sealed class LogWakeup : IDisposable
+    {
+        private readonly LogSource _source;
+        private readonly Process? _process;
+        private readonly object _gate = new();
+        private readonly SemaphoreSlim _signal = new(0, 1);
+        private HashSet<string> _pendingChanges = new(StringComparer.OrdinalIgnoreCase);
+        private HashSet<string> _changes = new(StringComparer.OrdinalIgnoreCase);
+        private FileSystemWatcher? _watcher;
+        private DateTime _directoryCreationUtc;
+        private bool _forceVerification;
+        private bool _restartWatcher;
+        private bool _disposed;
+
+        public LogWakeup(LogSource source, Process? process)
+        {
+            _source = source;
+            _process = process;
+            if (process is null) return;
+            process.Exited += ProcessExited;
+            try { process.EnableRaisingEvents = true; }
+            catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                // The polling loop still handles processes without an exit notification.
+            }
+        }
+
+        public bool PrepareScan(bool verificationDue)
+        {
+            bool restart;
+            bool verify;
+            lock (_gate)
+            {
+                _changes.Clear();
+                (_changes, _pendingChanges) = (_pendingChanges, _changes);
+                restart = _restartWatcher;
+                verify = _forceVerification;
+                _restartWatcher = false;
+                _forceVerification = false;
+            }
+
+            if (restart || (_watcher is not null
+                && Directory.GetCreationTimeUtc(_source.DirectoryPath) != _directoryCreationUtc))
+            {
+                DirectoryMissing();
+            }
+
+            return EnsureArmed() || verify || verificationDue || _watcher is null;
+        }
+
+        public bool EnsureArmed()
+        {
+            if (_watcher is not null || !Directory.Exists(_source.DirectoryPath)) return false;
+
+            FileSystemWatcher? watcher = null;
+            try
+            {
+                watcher = new FileSystemWatcher(_source.DirectoryPath);
+                watcher.IncludeSubdirectories = _source.IncludeSubdirectories;
+                watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName
+                    | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime;
+                watcher.InternalBufferSize = 65536;
+                watcher.Changed += FileChanged;
+                watcher.Created += TopologyChanged;
+                watcher.Renamed += TopologyChanged;
+                watcher.Error += WatcherError;
+                _directoryCreationUtc = Directory.GetCreationTimeUtc(_source.DirectoryPath);
+                watcher.EnableRaisingEvents = true;
+                _watcher = watcher;
+                return true;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
+                or NotSupportedException)
+            {
+                watcher?.Dispose();
+                return false;
+            }
+        }
+
+        public bool Changed(string path) => _changes.Count > 0 && _changes.Contains(Path.GetFullPath(path));
+
+        public Task<bool> WaitAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
+            _signal.WaitAsync(timeout, cancellationToken);
+
+        public void DirectoryMissing()
+        {
+            _watcher?.Dispose();
+            _watcher = null;
+        }
+
+        private void FileChanged(object sender, FileSystemEventArgs args)
+        {
+            if (MatchesLogPattern(args.Name)) Signal(args.FullPath);
+        }
+
+        private void TopologyChanged(object sender, FileSystemEventArgs args)
+        {
+            if (MatchesLogPattern(args.Name))
+            {
+                Signal(args.FullPath);
+            }
+            else if (_source.IncludeSubdirectories && Directory.Exists(args.FullPath))
+            {
+                Signal(verify: true);
+            }
+        }
+
+        private bool MatchesLogPattern(string? relativeName)
+        {
+            if (string.IsNullOrEmpty(relativeName)) return true;
+            var fileName = Path.GetFileName(relativeName.AsSpan());
+            return FileSystemName.MatchesSimpleExpression(
+                _source.SearchPattern, fileName, ignoreCase: OperatingSystem.IsWindows());
+        }
+        private void WatcherError(object sender, ErrorEventArgs args) => Signal(verify: true, restart: true);
+        private void ProcessExited(object? sender, EventArgs args) => Signal();
+
+        private void Signal(string? path = null, bool verify = false, bool restart = false)
+        {
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _forceVerification |= verify;
+                _restartWatcher |= restart;
+                if (path is not null && !_forceVerification)
+                {
+                    _pendingChanges.Add(path);
+                    _forceVerification = _pendingChanges.Count >= 256;
+                }
+                if (_signal.CurrentCount == 0) _signal.Release();
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_gate) _disposed = true;
+            if (_process is not null) _process.Exited -= ProcessExited;
+            DirectoryMissing();
+            _signal.Dispose();
+        }
+    }
 
     private sealed class Utf8FileDecodeState(bool stripLeadingBom)
     {
-        public Decoder Decoder { get; } = new UTF8Encoding(false, false).GetDecoder();
+        public Decoder Decoder { get; } = Encoding.UTF8.GetDecoder();
 
         public bool StripLeadingBom { get; set; } = stripLeadingBom;
     }

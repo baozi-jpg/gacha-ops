@@ -12,6 +12,12 @@ using GachaOps.Core.Models;
 using GachaOps.Core.Services;
 
 Console.OutputEncoding = Encoding.UTF8;
+if (args.Contains("--perf", StringComparer.Ordinal))
+{
+    Environment.ExitCode = await PerformanceBenchmarks.RunAsync(args);
+    return;
+}
+
 if (MaaEndUpdateWindowTests.IsHelper(args))
 {
     Environment.ExitCode = MaaEndUpdateWindowTests.RunHelper(args);
@@ -336,6 +342,12 @@ var tests = new (string Name, Func<Task> Run)[]
     ("MAA 结束行为由用户决定", MaaPostActionsAreUserConfigurableAsync),
     ("设置与历史能够恢复", SettingsAndHistoryRoundTripAsync),
     ("集中工具目录可创建全部适配器", ToolCatalogCreatesAllAdaptersAsync),
+    ("历史双实例缓存失效、保留期与损坏行修复", CoreReviewRegressionTests.HistoryStoreInvalidatesAndRepairsAcrossStoresAsync),
+    ("日志监视事件唤醒、等长轮换与退出末扫", CoreReviewRegressionTests.LogMonitorWakesForRotationAndScansAtExitAsync),
+    ("工具配置缓存跟踪文件改写和目录项变化", CoreReviewRegressionTests.ToolConfigCachesObserveFileAndDirectoryChangesAsync),
+    ("MaaEnd 任务失败首次加载本地化标签", CoreReviewRegressionTests.MaaEndObserverLoadsTaskLabelsOnlyOnFailureAsync),
+    ("进程快照识别当前进程并核对路径及时间", CoreReviewRegressionTests.ProcessSnapshotDetectsCurrentProcessAsync),
+    ("计划实例管道缓冲分帧和 ACK 回传", CoreReviewRegressionTests.ScheduledPipeBuffersFramesAndAcknowledgesEachRequestAsync),
     ("日志先复制后截断轮换窗口不重读旧日志", CoreReviewRegressionTests.LogMonitorCopyBeforeTruncateDoesNotRereadOldLogAsync),
     ("空扫后截断活动日志保留轮换备份的尾行与 UTF-8 状态", CoreReviewRegressionTests.LogMonitorKeepsBackupTailAfterIdleScanAsync),
     ("捕获检查点时临时锁定的已存在文件解锁后不从零重读旧日志", CoreReviewRegressionTests.LogMonitorLockedFileAtCaptureDoesNotRereadOldEvidenceAsync),

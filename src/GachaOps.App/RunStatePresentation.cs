@@ -15,11 +15,23 @@ internal static class RunStatePresentation
     public static readonly Color ToneErrorColor = Color.FromRgb(198, 40, 40);      // #C62828
     public static readonly Color ToneNeutralColor = Color.FromRgb(161, 161, 170);  // #A1A1AA
 
-    private static readonly SolidColorBrush RunningTextBrush = CreateFrozenBrush(22, 82, 162);   // #1652A2
-    private static readonly SolidColorBrush QueuedTextBrush = CreateFrozenBrush(125, 85, 20);    // #7D5514
-    private static readonly SolidColorBrush SucceededTextBrush = CreateFrozenBrush(22, 101, 52); // #166534
-    private static readonly SolidColorBrush ErrorTextBrush = CreateFrozenBrush(180, 35, 24);     // #B42318
-    private static readonly SolidColorBrush NeutralTextBrush = CreateFrozenBrush(82, 82, 91);    // #52525B
+    private const int MaxCachedBrushes = 64;
+    private static readonly Dictionary<Color, SolidColorBrush> FrozenBrushes = new();
+    private static readonly StateBrushes[] BrushesByState = Enum.GetValues<RunState>()
+        .Select(state => new StateBrushes(
+            GetFrozenBrush(StateAccentColor(state)),
+            GetFrozenBrush(StateBackgroundColor(state)),
+            GetFrozenBrush(StateBorderColor(state)),
+            GetFrozenBrush(StateTextColor(state))))
+        .ToArray();
+
+    public static string ChannelText(int? channel) => channel switch
+    {
+        1 => "通道 1",
+        2 => "通道 2",
+        null => string.Empty,
+        _ => $"通道 {channel}"
+    };
 
     public static string StateName(RunState state) => state switch
     {
@@ -152,23 +164,46 @@ internal static class RunStatePresentation
         _ => ToneNeutralColor
     };
 
-    public static Brush StateTextBrush(RunState state) => state switch
+    private static Color StateTextColor(RunState state) => state switch
     {
-        RunState.Running => RunningTextBrush,
-        RunState.Queued or RunState.CompletedWithErrors => QueuedTextBrush,
-        RunState.Succeeded => SucceededTextBrush,
-        RunState.Failed or RunState.TimedOut => ErrorTextBrush,
-        _ => NeutralTextBrush
+        RunState.Running => Color.FromRgb(22, 82, 162),                        // #1652A2
+        RunState.Queued or RunState.CompletedWithErrors => Color.FromRgb(125, 85, 20), // #7D5514
+        RunState.Succeeded => Color.FromRgb(22, 101, 52),                     // #166534
+        RunState.Failed or RunState.TimedOut => Color.FromRgb(180, 35, 24),    // #B42318
+        _ => Color.FromRgb(82, 82, 91)                                        // #52525B
     };
+
+    public static SolidColorBrush StateAccentBrush(RunState state) => GetStateBrushes(state).Accent;
+
+    public static SolidColorBrush StateBackgroundBrush(RunState state) => GetStateBrushes(state).Background;
+
+    public static SolidColorBrush StateBorderBrush(RunState state) => GetStateBrushes(state).Border;
+
+    public static SolidColorBrush StateTextBrush(RunState state) => GetStateBrushes(state).Text;
+
+    private static ref readonly StateBrushes GetStateBrushes(RunState state)
+    {
+        var index = (uint)state < (uint)BrushesByState.Length ? (int)state : (int)RunState.Idle;
+        return ref BrushesByState[index];
+    }
 
     public static string FormatDuration(TimeSpan duration) => duration.TotalHours >= 1
         ? $"{(int)duration.TotalHours}:{duration.Minutes:00}:{duration.Seconds:00}"
         : $"{duration.Minutes:00}:{duration.Seconds:00}";
 
-    private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
+    public static SolidColorBrush GetFrozenBrush(Color color)
     {
-        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
-        brush.Freeze();
-        return brush;
+        lock (FrozenBrushes)
+        {
+            if (FrozenBrushes.TryGetValue(color, out var brush)) return brush;
+
+            brush = new SolidColorBrush(color);
+            brush.Freeze();
+            if (FrozenBrushes.Count < MaxCachedBrushes) FrozenBrushes.Add(color, brush);
+            return brush;
+        }
     }
+
+    private readonly record struct StateBrushes(
+        SolidColorBrush Accent, SolidColorBrush Background, SolidColorBrush Border, SolidColorBrush Text);
 }

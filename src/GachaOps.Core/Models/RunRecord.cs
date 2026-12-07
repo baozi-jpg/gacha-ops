@@ -2,7 +2,13 @@ namespace GachaOps.Core.Models;
 
 public sealed record RunRecord
 {
-    public Guid Id { get; init; } = Guid.NewGuid();
+    public RunRecord() : this(Guid.NewGuid())
+    {
+    }
+
+    internal RunRecord(Guid id) => Id = id;
+
+    public Guid Id { get; init; }
 
     public required ToolId ToolId { get; init; }
 

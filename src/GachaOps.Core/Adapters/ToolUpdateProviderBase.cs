@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -64,15 +65,10 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
             }
             else
             {
-                var running = DeduplicateProcesses(GetRelatedProcessPaths(settings)
-                    .Where(path => !string.IsNullOrWhiteSpace(path))
-                    .SelectMany(path => FindProcessesByPath(path, DateTimeOffset.MinValue)));
-                if (running.Count > 0)
+                if (HasRelatedProcess(settings, DateTimeOffset.MinValue))
                 {
                     issues.Add($"{DisplayName} 官方更新入口已经在运行，请等待其结束后重试。");
                 }
-
-                DisposeProcesses(running);
             }
         }
         catch (Exception exception) when (exception is IOException or InvalidOperationException)
@@ -254,7 +250,7 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
 
         Process? pendingProcess = null;
         if (pending.ProcessId is { } processId
-            && TryGetMatchingProcess(processId, pending.ProcessPath, out var matchedProcess))
+            && TryGetMatchingProcess(processId, pending.ProcessPath, ProcessStartCutoff(pending.StartedAt), out var matchedProcess))
         {
             pendingProcess = matchedProcess;
         }
@@ -445,36 +441,40 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
         }
 
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[128 * 1024];
-        long totalLength = 0;
-        foreach (var path in paths)
+        const int bufferSize = 64 * 1024;
+        var buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
+        try
         {
-            if (!File.Exists(path))
+            long totalLength = 0;
+            foreach (var path in paths)
             {
-                throw new FileNotFoundException($"{DisplayName} 指纹文件不存在。", path);
+                if (!File.Exists(path))
+                {
+                    throw new FileNotFoundException($"{DisplayName} 指纹文件不存在。", path);
+                }
+
+                hash.AppendData(Encoding.UTF8.GetBytes(Path.GetFileName(path).ToUpperInvariant()));
+                await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete, bufferSize: 1,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+                totalLength += stream.Length;
+                var memory = buffer.AsMemory(0, bufferSize);
+                while (await stream.ReadAsync(memory, cancellationToken).ConfigureAwait(false) is var read && read > 0)
+                {
+                    hash.AppendData(buffer.AsSpan(0, read));
+                }
             }
 
-            hash.AppendData(Encoding.UTF8.GetBytes(Path.GetFileName(path).ToUpperInvariant()));
-            await using var stream = new FileStream(
-                path,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete,
-                bufferSize: buffer.Length,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
-            totalLength += stream.Length;
-            while (await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false) is var read
-                   && read > 0)
-            {
-                hash.AppendData(buffer.AsSpan(0, read));
-            }
+            return new ToolVersionFingerprint(
+                NormalizeVersion(ReadVersion(settings) ?? string.Empty),
+                Convert.ToHexString(hash.GetHashAndReset()),
+                totalLength,
+                DateTimeOffset.UtcNow);
         }
-
-        return new ToolVersionFingerprint(
-            NormalizeVersion(ReadVersion(settings)),
-            Convert.ToHexString(hash.GetHashAndReset()),
-            totalLength,
-            DateTimeOffset.UtcNow);
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     protected static string NormalizeVersion(string value)
@@ -581,9 +581,17 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
         {
             try
             {
-                var fingerprint = await CaptureFingerprintAsync(settings, timeout.Token).ConfigureAwait(false);
-                if (TryParseComparableVersion(fingerprint.Version, out var currentVersion)
-                    && CompareVersions(currentVersion, targetVersion) >= 0)
+                var version = ReadVersion(settings);
+                var normalizedVersion = version is null ? null : NormalizeVersion(version);
+                var targetReached = normalizedVersion is not null
+                    && TryParseComparableVersion(normalizedVersion, out var currentVersion)
+                    && CompareVersions(currentVersion, targetVersion) >= 0;
+                var fingerprint = targetReached || previousTargetFingerprint is not null
+                    ? await CaptureFingerprintAsync(settings, timeout.Token).ConfigureAwait(false)
+                    : null;
+                if (fingerprint is not null
+                    && TryParseComparableVersion(fingerprint.Version, out var fingerprintVersion)
+                    && CompareVersions(fingerprintVersion, targetVersion) >= 0)
                 {
                     if (previousTargetFingerprint is not null
                         && SameFingerprint(previousTargetFingerprint, fingerprint)
@@ -656,14 +664,9 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
 
     private bool HasUpdateWorkerProcess(AppSettings settings, DateTimeOffset startedAt)
     {
-        var workers = GetUpdateWorkerProcessPaths(settings)
-            .Where(path => !string.IsNullOrWhiteSpace(path))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .SelectMany(path => FindProcessesByPath(path, startedAt))
-            .ToArray();
-        var found = workers.Length > 0;
-        DisposeProcesses(workers);
-        return found;
+        var cutoff = ProcessStartCutoff(startedAt);
+        return ProcessSnapshot.FindProcessesByPaths(GetUpdateWorkerProcessPaths(settings))
+            .Any(match => match.CouldHaveStartedAfter(cutoff));
     }
 
     protected virtual void RequestNormalProcessClose(Process process)
@@ -685,84 +688,47 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
                 return true;
             }
 
-            foreach (var process in running)
+            foreach (var match in running)
             {
-                try
+                if (match.StartedAt is not { } capturedStart
+                    || !TryGetMatchingProcess(match.Id, executablePath, capturedStart, out var process, exactStart: true))
                 {
-                    RequestNormalProcessClose(process);
+                    continue;
                 }
-                catch (InvalidOperationException)
+
+                using (process)
                 {
-                }
-                finally
-                {
-                    process.Dispose();
+                    try { RequestNormalProcessClose(process); }
+                    catch (InvalidOperationException) { }
                 }
             }
 
             await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
         }
 
-        var remaining = FindProcessesByPath(executablePath, startedAt);
-        var closed = remaining.Count == 0;
-        DisposeProcesses(remaining);
-        return closed;
-    }
-
-    private List<Process> FindRelatedProcesses(AppSettings settings, DateTimeOffset startedAt)
-    {
-        var paths = GetRelatedProcessPaths(settings)
-            .Where(path => !string.IsNullOrWhiteSpace(path))
-            .Distinct(StringComparer.OrdinalIgnoreCase);
-        return DeduplicateProcesses(paths.SelectMany(path => FindProcessesByPath(path, startedAt)));
+        return FindProcessesByPath(executablePath, startedAt).Count == 0;
     }
 
     private bool HasRelatedProcess(AppSettings settings, DateTimeOffset startedAt)
     {
-        var related = FindRelatedProcesses(settings, startedAt);
-        var found = related.Count > 0;
-        DisposeProcesses(related);
-        return found;
+        var cutoff = ProcessStartCutoff(startedAt);
+        return ProcessSnapshot.FindProcessesByPaths(GetRelatedProcessPaths(settings))
+            .Any(match => match.CouldHaveStartedAfter(cutoff));
     }
 
-    private static List<Process> FindProcessesByPath(string executablePath, DateTimeOffset startedAt)
+    private static List<ProcessSnapshot.Match> FindProcessesByPath(string executablePath, DateTimeOffset startedAt)
     {
-        var result = new List<Process>();
-        var processName = Path.GetFileNameWithoutExtension(executablePath);
-        if (string.IsNullOrWhiteSpace(processName))
-        {
-            return result;
-        }
-
-        foreach (var process in Process.GetProcessesByName(processName))
-        {
-            try
-            {
-                var processPath = process.MainModule?.FileName;
-                var processStartedAt = new DateTimeOffset(process.StartTime.ToUniversalTime());
-                if (string.Equals(
-                        Path.GetFullPath(processPath ?? string.Empty),
-                        Path.GetFullPath(executablePath),
-                        StringComparison.OrdinalIgnoreCase)
-                    && (startedAt == DateTimeOffset.MinValue || processStartedAt >= startedAt.AddSeconds(-2)))
-                {
-                    result.Add(process);
-                    continue;
-                }
-            }
-            catch (Exception exception) when (exception is InvalidOperationException
-                                               or System.ComponentModel.Win32Exception
-                                               or ArgumentException)
-            {
-            }
-
-            process.Dispose();
-        }
-
-        return result;
+        var cutoff = ProcessStartCutoff(startedAt);
+        return ProcessSnapshot.FindProcessesByPaths([executablePath])
+            .Where(match => match.CouldHaveStartedAfter(cutoff))
+            .ToList();
     }
 
-    private static bool TryGetMatchingProcess(int processId, string? expectedPath, out Process process)
+    private static DateTimeOffset ProcessStartCutoff(DateTimeOffset startedAt) =>
+        startedAt <= DateTimeOffset.MinValue.AddSeconds(2) ? DateTimeOffset.MinValue : startedAt.AddSeconds(-2);
+
+    private static bool TryGetMatchingProcess(
+        int processId, string? expectedPath, DateTimeOffset startedAt, out Process process, bool exactStart = false)
     {
         process = null!;
         Process? candidate = null;
@@ -770,6 +736,8 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
         {
             candidate = Process.GetProcessById(processId);
             if (candidate.HasExited) return false;
+            var actualStart = new DateTimeOffset(candidate.StartTime.ToUniversalTime());
+            if (exactStart ? actualStart != startedAt : actualStart < startedAt) return false;
 
             if (!string.IsNullOrWhiteSpace(expectedPath))
             {
@@ -809,28 +777,6 @@ public abstract class ToolUpdateProviderBase : IToolUpdateProvider
         catch (InvalidOperationException)
         {
             return true;
-        }
-    }
-
-    private static List<Process> DeduplicateProcesses(IEnumerable<Process> processes)
-    {
-        var unique = new Dictionary<int, Process>();
-        foreach (var process in processes)
-        {
-            if (!unique.TryAdd(process.Id, process))
-            {
-                process.Dispose();
-            }
-        }
-
-        return unique.Values.ToList();
-    }
-
-    private static void DisposeProcesses(IEnumerable<Process> processes)
-    {
-        foreach (var process in processes)
-        {
-            process.Dispose();
         }
     }
 

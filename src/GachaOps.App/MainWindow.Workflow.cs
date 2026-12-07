@@ -29,6 +29,7 @@ public partial class MainWindow : IWorkflowRunHost
         LastRunDetailsButton.IsEnabled = false;
         ResetLiveLog();
         _runningTools.Clear();
+        UpdateDurationTimer();
         _activityItems.Clear();
         UpdateActivityEmptyState();
         RoundStartedTimeText.Text = $"{DateTime.Now:HH:mm:ss} 开始";

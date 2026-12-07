@@ -6,7 +6,6 @@ namespace GachaOps.Core.Services;
 public sealed class ToolUpdateStateStore
 {
     private readonly string _statePath;
-    private readonly JsonSerializerOptions _options = SettingsStore.CreateJsonOptions();
 
     public ToolUpdateStateStore(string? appDataRoot = null)
     {
@@ -29,9 +28,9 @@ public sealed class ToolUpdateStateStore
                 FileShare.Read | FileShare.Delete,
                 bufferSize: 16 * 1024,
                 FileOptions.Asynchronous | FileOptions.SequentialScan);
-            var state = await JsonSerializer.DeserializeAsync<ToolUpdatePersistentState>(
+            var state = await JsonSerializer.DeserializeAsync(
                 stream,
-                _options,
+                GachaOpsJsonContext.Indented.ToolUpdatePersistentState,
                 cancellationToken).ConfigureAwait(false);
             if (state is null || state.SchemaVersion != 1)
             {
@@ -71,7 +70,8 @@ public sealed class ToolUpdateStateStore
             await using (var stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write,
                              FileShare.None, bufferSize: 16 * 1024, FileOptions.Asynchronous))
             {
-                await JsonSerializer.SerializeAsync(stream, state, _options, cancellationToken).ConfigureAwait(false);
+                await JsonSerializer.SerializeAsync(stream, state, GachaOpsJsonContext.Indented.ToolUpdatePersistentState, cancellationToken)
+                    .ConfigureAwait(false);
                 stream.Flush(flushToDisk: true);
             }
             cancellationToken.ThrowIfCancellationRequested();

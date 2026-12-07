@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -5,6 +6,8 @@ namespace GachaOps.Core.Services;
 
 internal static class DiagnosticJournal
 {
+    private static readonly ConcurrentDictionary<string, string> MutexNames = new(StringComparer.Ordinal);
+
     public static void Append(string path, string line) =>
         WithExclusiveAccess(path, () => File.AppendAllText(path, line));
 
@@ -13,8 +16,9 @@ internal static class DiagnosticJournal
     {
         var fullPath = Path.GetFullPath(path);
         if (OperatingSystem.IsWindows()) fullPath = fullPath.ToUpperInvariant();
-        var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fullPath)));
-        using var mutex = OpenMutex(key);
+        var name = MutexNames.GetOrAdd(fullPath, static path =>
+            $"GachaOps-Log-{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(path)))}");
+        using var mutex = OpenMutex(name);
         try
         {
             if (!mutex.WaitOne(TimeSpan.FromSeconds(2))) throw new IOException("诊断日志正忙");
@@ -27,11 +31,11 @@ internal static class DiagnosticJournal
         finally { mutex.ReleaseMutex(); }
     }
 
-    private static Mutex OpenMutex(string key)
+    private static Mutex OpenMutex(string name)
     {
         try
         {
-            return new Mutex(false, $"GachaOps-Log-{key}", new NamedWaitHandleOptions
+            return new Mutex(false, name, new NamedWaitHandleOptions
             {
                 CurrentUserOnly = true,
                 CurrentSessionOnly = false

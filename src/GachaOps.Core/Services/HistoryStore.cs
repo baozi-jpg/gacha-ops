@@ -1,3 +1,7 @@
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.Collections.ObjectModel;
+using System.Text;
 using System.Text.Json;
 using GachaOps.Core.Models;
 
@@ -18,63 +22,90 @@ public sealed class HistoryStore
             return comparison != 0 ? comparison : left.Id.CompareTo(right.Id);
         });
 
+    private const int BufferSize = 64 * 1024;
+    private static readonly byte[] NewLine = Encoding.UTF8.GetBytes(Environment.NewLine);
+    private static readonly ConcurrentDictionary<string, HistoryFileAccess> Files = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
     private readonly string _historyPath;
-    private readonly JsonSerializerOptions _options;
     private readonly TimeProvider _timeProvider;
-    private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private readonly HistoryFileAccess _fileAccess;
+    private ArrayBufferWriter<byte>? _writeBuffer;
+    private HistorySnapshot? _snapshot;
 
     public HistoryStore(string? appDataRoot = null, TimeProvider? timeProvider = null)
     {
-        _options = SettingsStore.CreateJsonOptions();
-        _options.WriteIndented = false;
         _timeProvider = timeProvider ?? TimeProvider.System;
         var root = appDataRoot ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "GachaOps");
         _historyPath = Path.Combine(root, "runs", "history.jsonl");
+        _fileAccess = Files.GetOrAdd(Path.GetFullPath(_historyPath), static _ => new HistoryFileAccess());
     }
 
     public string HistoryPath => _historyPath;
 
     public async Task AppendAsync(RunRecord record, CancellationToken cancellationToken = default)
     {
-        var directory = Path.GetDirectoryName(_historyPath)
-            ?? throw new InvalidOperationException("历史路径没有父目录。");
-        Directory.CreateDirectory(directory);
-
-        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _fileAccess.WriteGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             var cutoff = _timeProvider.GetUtcNow().AddDays(-7);
-            var (retainedRecords, rewriteRequired) = await ReadRetainedRecordsAsync(
-                cutoff,
-                cancellationToken).ConfigureAwait(false);
-            if (record.EndedAt < cutoff)
+            var stamp = ReadFileStamp();
+            var snapshot = GetSnapshot(stamp, cutoff);
+            RunRecord? persistedRecord = null;
+            if (record.EndedAt >= cutoff)
             {
+                var normalized = WithBoundedLogExcerpt(record);
+                persistedRecord = FreezeLogExcerpt(normalized, copy: ReferenceEquals(record, normalized));
+            }
+            if (snapshot is null)
+            {
+                if (!stamp.Exists) Directory.CreateDirectory(Path.GetDirectoryName(_historyPath)!);
+                var (records, rewriteRequired, scannedStamp) = await ScanAsync(stamp, cutoff, cancellationToken)
+                    .ConfigureAwait(false);
+                stamp = scannedStamp;
                 if (rewriteRequired)
                 {
-                    await RewriteAsync(retainedRecords, cancellationToken).ConfigureAwait(false);
+                    if (persistedRecord is not null) records.Add(persistedRecord);
+                    await RewriteAsync(records, cancellationToken).ConfigureAwait(false);
+                    _snapshot = CreateSnapshot(ReadFileStamp(), records);
+                    return;
                 }
-
-                return;
+                snapshot = CreateSnapshot(stamp, records);
+                _snapshot = snapshot;
             }
+            if (persistedRecord is null) return;
 
-            var persistedRecord = WithBoundedLogExcerpt(record);
-            if (rewriteRequired)
+            var line = SerializeLine(persistedRecord);
+            _fileAccess.Revision++;
+            await using (var stream = new FileStream(_historyPath, FileMode.Append, FileAccess.Write, FileShare.Read,
+                             bufferSize: 1, FileOptions.Asynchronous))
             {
-                var snapshot = new List<RunRecord>(retainedRecords.Count + 1);
-                snapshot.AddRange(retainedRecords);
-                snapshot.Add(persistedRecord);
-                await RewriteAsync(snapshot, cancellationToken).ConfigureAwait(false);
-                return;
+                await stream.WriteAsync(line, cancellationToken).ConfigureAwait(false);
             }
 
-            var line = JsonSerializer.Serialize(persistedRecord, _options) + Environment.NewLine;
-            await File.AppendAllTextAsync(_historyPath, line, cancellationToken).ConfigureAwait(false);
+            var updatedStamp = ReadFileStamp();
+            if (updatedStamp.Exists && updatedStamp.Length == stamp.Length + line.Length
+                && (!stamp.Exists || updatedStamp.CreationTimeUtc == stamp.CreationTimeUtc))
+            {
+                snapshot.Add(persistedRecord);
+                snapshot.Stamp = updatedStamp;
+                snapshot.Revision = _fileAccess.Revision;
+            }
+            else
+            {
+                _snapshot = null;
+            }
+        }
+        catch
+        {
+            _snapshot = null;
+            throw;
         }
         finally
         {
-            _writeGate.Release();
+            _fileAccess.WriteGate.Release();
         }
     }
 
@@ -95,30 +126,92 @@ public sealed class HistoryStore
         int? maximumCount,
         CancellationToken cancellationToken)
     {
-        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _fileAccess.WriteGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             var cutoff = _timeProvider.GetUtcNow().AddDays(-7);
-            var (retainedRecords, rewriteRequired) = await ReadRetainedRecordsAsync(
-                cutoff,
-                cancellationToken).ConfigureAwait(false);
+            var stamp = ReadFileStamp();
+            if (GetSnapshot(stamp, cutoff) is { } cached) return cached.CopyLatest(maximumCount);
+
+            var (records, rewriteRequired, scannedStamp) = await ScanAsync(stamp, cutoff, cancellationToken)
+                .ConfigureAwait(false);
+            stamp = scannedStamp;
             if (rewriteRequired)
             {
-                try { await RewriteAsync(retainedRecords, cancellationToken).ConfigureAwait(false); }
+                try
+                {
+                    await RewriteAsync(records, cancellationToken).ConfigureAwait(false);
+                    stamp = ReadFileStamp();
+                }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
                     // A read can return the retained snapshot even when pruning must wait.
+                    return CreateSnapshot(default, records).CopyLatest(maximumCount);
                 }
             }
 
-            var orderedRecords = retainedRecords.Order(LatestFirstComparer);
-            return maximumCount is { } recentLimit
-                ? orderedRecords.Take(recentLimit).ToArray()
-                : orderedRecords.ToArray();
+            var snapshot = CreateSnapshot(stamp, records);
+            if (stamp.Exists) _snapshot = snapshot;
+            return snapshot.CopyLatest(maximumCount);
         }
         finally
         {
-            _writeGate.Release();
+            _fileAccess.WriteGate.Release();
+        }
+    }
+
+    private FileStamp ReadFileStamp()
+    {
+        var file = new FileInfo(_historyPath);
+        return file.Exists ? new FileStamp(true, file.Length, file.LastWriteTimeUtc, file.CreationTimeUtc) : default;
+    }
+
+    private HistorySnapshot? GetSnapshot(FileStamp stamp, DateTimeOffset cutoff)
+    {
+        if (stamp.Exists && _snapshot is { } snapshot && snapshot.Stamp == stamp
+            && snapshot.Revision == _fileAccess.Revision
+            && snapshot.EarliestRetainedEndedAt >= cutoff)
+        {
+            return snapshot;
+        }
+
+        _snapshot = null;
+        return null;
+    }
+
+    private HistorySnapshot CreateSnapshot(FileStamp stamp, List<RunRecord> records)
+    {
+        var earliest = DateTimeOffset.MaxValue;
+        var alreadyOrdered = true;
+        for (var index = 0; index < records.Count; index++)
+        {
+            var record = records[index];
+            if (record.EndedAt < earliest) earliest = record.EndedAt;
+            // Equal keys still need to read back in original file order.
+            alreadyOrdered &= index == 0 || LatestFirstComparer.Compare(records[index - 1], record) > 0;
+        }
+
+        if (!alreadyOrdered)
+        {
+            records = records.Order(LatestFirstComparer).ToList();
+            records.Reverse();
+        }
+        return new HistorySnapshot(stamp, records, earliest) { Revision = _fileAccess.Revision };
+    }
+
+    private async Task<(List<RunRecord> Records, bool RewriteRequired, FileStamp Stamp)> ScanAsync(
+        FileStamp stamp,
+        DateTimeOffset cutoff,
+        CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (records, rewriteRequired) = await ReadRetainedRecordsAsync(cutoff, cancellationToken)
+                .ConfigureAwait(false);
+            var currentStamp = ReadFileStamp();
+            if (stamp == currentStamp) return (records, rewriteRequired, stamp);
+            stamp = currentStamp;
         }
     }
 
@@ -131,12 +224,8 @@ public sealed class HistoryStore
         FileStream stream;
         try
         {
-            stream = new FileStream(
-                _historyPath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete,
-                bufferSize: 16 * 1024,
+            stream = new FileStream(_historyPath, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, bufferSize: 1,
                 FileOptions.Asynchronous | FileOptions.SequentialScan);
         }
         catch (FileNotFoundException)
@@ -149,36 +238,81 @@ public sealed class HistoryStore
         }
 
         await using var ownedStream = stream;
-        using var reader = new StreamReader(stream);
-        while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
+        var buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
+        try
         {
-            if (string.IsNullOrWhiteSpace(line))
+            var count = await stream.ReadAtLeastAsync(buffer.AsMemory(0, BufferSize), 4, false, cancellationToken)
+                .ConfigureAwait(false);
+            if (HasLegacyEncodingBom(buffer.AsSpan(0, count)))
             {
-                rewriteRequired = true;
-                continue;
+                stream.Position = 0;
+                using var reader = new StreamReader(stream, leaveOpen: true);
+                while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
+                {
+                    try { AddRecord(JsonSerializer.Deserialize(line, GachaOpsJsonContext.Default.RunRecord)); }
+                    catch (JsonException) { rewriteRequired = true; }
+                }
+                // Keep a legacy UTF-16/32 row readable, then rewrite before appending UTF-8.
+                return (retainedRecords, true);
             }
 
-            try
+            ArrayBufferWriter<byte>? carry = null;
+            var firstLine = true;
+            var previousWasCr = false;
+            var endsWithNewLine = true;
+            while (count != 0)
             {
-                var record = JsonSerializer.Deserialize<RunRecord>(line, _options);
-                if (record is not null)
+                endsWithNewLine = buffer[count - 1] == (byte)'\n';
+                var remaining = buffer.AsSpan(0, count);
+                while (!remaining.IsEmpty)
                 {
-                    if (record.EndedAt < cutoff)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (previousWasCr && remaining[0] == (byte)'\n') remaining = remaining[1..];
+                    previousWasCr = false;
+                    if (remaining.IsEmpty) break;
+
+                    var separator = remaining.IndexOfAny((byte)'\r', (byte)'\n');
+                    if (separator < 0)
                     {
-                        rewriteRequired = true;
+                        (carry ??= new ArrayBufferWriter<byte>()).Write(remaining);
+                        break;
+                    }
+
+                    var line = remaining[..separator];
+                    if (carry is { WrittenCount: > 0 })
+                    {
+                        carry.Write(line);
+                        ReadLine(carry.WrittenSpan, firstLine);
+                        carry.ResetWrittenCount();
                     }
                     else
                     {
-                        var normalized = WithBoundedLogExcerpt(record);
-                        rewriteRequired |= record.LogExcerpt is null
-                            || !record.LogExcerpt.SequenceEqual(normalized.LogExcerpt);
-                        retainedRecords.Add(normalized);
+                        ReadLine(line, firstLine);
                     }
+
+                    firstLine = false;
+                    previousWasCr = remaining[separator] == (byte)'\r';
+                    remaining = remaining[(separator + 1)..];
                 }
-                else
-                {
-                    rewriteRequired = true;
-                }
+                count = await stream.ReadAsync(buffer.AsMemory(0, BufferSize), cancellationToken).ConfigureAwait(false);
+            }
+            if (carry is { WrittenCount: > 0 }) ReadLine(carry.WrittenSpan, firstLine);
+            rewriteRequired |= !endsWithNewLine;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+
+        return (retainedRecords, rewriteRequired);
+
+        void ReadLine(ReadOnlySpan<byte> line, bool firstLine)
+        {
+            if (firstLine && line.StartsWith(Encoding.UTF8.Preamble)) line = line[3..];
+            try
+            {
+                AddRecord(line.IsEmpty ? null : HistoryJsonLine.TryRead(line)
+                    ?? JsonSerializer.Deserialize(line, GachaOpsJsonContext.Default.RunRecord));
             }
             catch (JsonException)
             {
@@ -186,14 +320,35 @@ public sealed class HistoryStore
             }
         }
 
-        // ReadLineAsync also accepts a final line without a separator; appending to it would join two JSON values.
-        if (stream.Length > 0)
+        void AddRecord(RunRecord? record)
         {
-            stream.Seek(-1, SeekOrigin.End);
-            rewriteRequired |= stream.ReadByte() is not ('\r' or '\n');
-        }
+            if (record is null || record.EndedAt < cutoff)
+            {
+                rewriteRequired = true;
+                return;
+            }
 
-        return (retainedRecords, rewriteRequired);
+            var normalized = WithBoundedLogExcerpt(record);
+            rewriteRequired |= !ReferenceEquals(record, normalized);
+            retainedRecords.Add(FreezeLogExcerpt(normalized, copy: false));
+        }
+    }
+
+    private static bool HasLegacyEncodingBom(ReadOnlySpan<byte> bytes) =>
+        bytes.StartsWith(Encoding.Unicode.Preamble)
+        || bytes.StartsWith(Encoding.BigEndianUnicode.Preamble)
+        || bytes.StartsWith<byte>([0, 0, 0xFE, 0xFF]);
+
+    private ReadOnlyMemory<byte> SerializeLine(RunRecord record)
+    {
+        var buffer = _writeBuffer ??= new ArrayBufferWriter<byte>();
+        buffer.ResetWrittenCount();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            JsonSerializer.Serialize(writer, record, GachaOpsJsonContext.Default.RunRecord);
+        }
+        buffer.Write(NewLine);
+        return buffer.WrittenMemory;
     }
 
     private async Task RewriteAsync(
@@ -203,26 +358,19 @@ public sealed class HistoryStore
         var temporaryPath = string.Concat(_historyPath, ".", Guid.NewGuid().ToString("N"), ".tmp");
         try
         {
-            await using (var stream = new FileStream(
-                             temporaryPath,
-                             FileMode.CreateNew,
-                             FileAccess.Write,
-                             FileShare.None,
-                             bufferSize: 16 * 1024,
-                             FileOptions.Asynchronous | FileOptions.SequentialScan))
-            await using (var writer = new StreamWriter(stream))
+            await using (var stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write,
+                             FileShare.None, bufferSize: 16 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
             {
                 foreach (var record in records)
                 {
-                    await writer.WriteLineAsync(
-                        JsonSerializer.Serialize(WithBoundedLogExcerpt(record), _options).AsMemory(),
-                        cancellationToken).ConfigureAwait(false);
+                    await stream.WriteAsync(SerializeLine(record), cancellationToken).ConfigureAwait(false);
                 }
 
-                await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
                 stream.Flush(flushToDisk: true);
             }
 
+            _fileAccess.Revision++;
             File.Move(temporaryPath, _historyPath, overwrite: true);
         }
         finally
@@ -235,13 +383,87 @@ public sealed class HistoryStore
 
     private static RunRecord WithBoundedLogExcerpt(RunRecord record)
     {
-        // Keep the monitor's existing evidence selection, bounded again for legacy/imported records.
-        var excerpt = record.State is RunState.Failed or RunState.TimedOut or RunState.CompletedWithErrors
-            ? (record.LogExcerpt ?? []).Where(line => !string.IsNullOrWhiteSpace(line)).TakeLast(20)
+        var excerpt = record.LogExcerpt;
+        if (excerpt is null) return record with { LogExcerpt = Array.Empty<string>() };
+        if (excerpt.Count == 0) return record;
+        if (record.State is not (RunState.Failed or RunState.TimedOut or RunState.CompletedWithErrors))
+            return record with { LogExcerpt = Array.Empty<string>() };
+
+        if (excerpt.Count <= 20)
+        {
+            var clean = true;
+            foreach (var line in excerpt)
+            {
+                if (string.IsNullOrWhiteSpace(line) || line.Length > 600 || line.AsSpan().ContainsAny('\r', '\n'))
+                {
+                    clean = false;
+                    break;
+                }
+            }
+            if (clean) return record;
+        }
+
+        return record with
+        {
+            LogExcerpt = excerpt.Where(line => !string.IsNullOrWhiteSpace(line)).TakeLast(20)
                 .Select(line => line.Replace('\r', ' ').Replace('\n', ' '))
                 .Select(line => line.Length <= 600 ? line : string.Concat(line.AsSpan(0, 597), "..."))
                 .ToArray()
-            : Array.Empty<string>();
-        return record with { LogExcerpt = excerpt };
+        };
+    }
+
+    private static RunRecord FreezeLogExcerpt(RunRecord record, bool copy)
+    {
+        var original = record.LogExcerpt;
+        if (ReferenceEquals(original, Array.Empty<string>())) return record;
+        if (original.Count == 0) return record with { LogExcerpt = Array.Empty<string>() };
+        var excerpt = !copy && original is IList<string> owned ? owned : original.ToArray();
+        return record with { LogExcerpt = new ReadOnlyCollection<string>(excerpt) };
+    }
+
+    private readonly record struct FileStamp(bool Exists, long Length, DateTime LastWriteTimeUtc, DateTime CreationTimeUtc);
+
+    private sealed class HistoryFileAccess
+    {
+        public SemaphoreSlim WriteGate { get; } = new(1, 1);
+        // Shared by stores targeting the same path, even when a rewrite preserves the file stamp.
+        public long Revision { get; set; }
+    }
+
+    // Only clean snapshots are cached. The newest end of the list supports amortized O(1) appends.
+    private sealed class HistorySnapshot(FileStamp stamp, List<RunRecord> oldestFirst, DateTimeOffset earliestEndedAt)
+    {
+        public FileStamp Stamp { get; set; } = stamp;
+        public long Revision { get; set; }
+        public DateTimeOffset EarliestRetainedEndedAt { get; private set; } = earliestEndedAt;
+
+        public void Add(RunRecord record)
+        {
+            var low = 0;
+            var high = oldestFirst.Count;
+            if (high == 0 || LatestFirstComparer.Compare(record, oldestFirst[^1]) < 0)
+            {
+                oldestFirst.Add(record);
+            }
+            else
+            {
+                while (low < high)
+                {
+                    var middle = low + (high - low) / 2;
+                    if (LatestFirstComparer.Compare(record, oldestFirst[middle]) < 0) low = middle + 1;
+                    else high = middle;
+                }
+                oldestFirst.Insert(low, record);
+            }
+            if (record.EndedAt < EarliestRetainedEndedAt) EarliestRetainedEndedAt = record.EndedAt;
+        }
+
+        public RunRecord[] CopyLatest(int? maximumCount)
+        {
+            var result = new RunRecord[Math.Min(maximumCount ?? oldestFirst.Count, oldestFirst.Count)];
+            for (var index = 0; index < result.Length; index++)
+                result[index] = oldestFirst[oldestFirst.Count - 1 - index];
+            return result;
+        }
     }
 }

@@ -1,3 +1,4 @@
+﻿using System.Buffers;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -8,6 +9,9 @@ namespace GachaOps.Core.Adapters;
 
 public sealed class MaaEndAdapter : ProcessAutomationAdapter
 {
+    private const string TaskEventPrefix = "msg=Tasker.Task.";
+    private static readonly SearchValues<char> ChineseAnchorChars = SearchValues.Create("自连收");
+
     public MaaEndAdapter(LogMonitor? logMonitor = null)
         : base(logMonitor)
     {
@@ -38,14 +42,20 @@ public sealed class MaaEndAdapter : ProcessAutomationAdapter
 
     protected override Func<string, LogObservation> CreateLogObserver(AppSettings settings)
     {
-        var taskLabels = MaaEndTaskLabelResolver.Load(settings.MaaEndPath);
+        var executablePath = settings.MaaEndPath;
+        var taskLabels = new Lazy<IReadOnlyDictionary<string, string>>(() => MaaEndTaskLabelResolver.Load(executablePath));
         return line => ObserveLogLine(line, taskLabels);
     }
 
     private static LogObservation ObserveLogLine(
         string line,
-        IReadOnlyDictionary<string, string> taskLabels)
+        Lazy<IReadOnlyDictionary<string, string>> taskLabels)
     {
+        if (line.AsSpan().IndexOfAny(ChineseAnchorChars) < 0
+            && !line.Contains(TaskEventPrefix, StringComparison.Ordinal)
+            && !line.Contains("kind: tasks-", StringComparison.OrdinalIgnoreCase))
+            return default;
+
         var completedWithErrors = line.Contains("kind: tasks-failed", StringComparison.OrdinalIgnoreCase)
             || line.Contains("kind: tasks-error", StringComparison.OrdinalIgnoreCase);
         var runCompleted = completedWithErrors
@@ -53,14 +63,18 @@ public sealed class MaaEndAdapter : ProcessAutomationAdapter
             || line.Contains("自动执行任务完成，关闭自身", StringComparison.Ordinal)
             || IsCurrentSelfStopCompletion(line);
         // MaaEnd retries a timed-out connection before deciding whether the run can start.
-        var connectionRetry = line.Contains("连接失败，第 ", StringComparison.Ordinal)
-            && line.TrimEnd().EndsWith(" 次重试...", StringComparison.Ordinal);
-        var blockingFailure = line.Contains("连接失败", StringComparison.Ordinal) && !connectionRetry;
-        var startedWorkItemId = GetTaskEventId(line, "msg=Tasker.Task.Starting", out _);
-        var succeededWorkItemId = GetTaskEventId(line, "msg=Tasker.Task.Succeeded", out _);
-        var failedWorkItemId = GetTaskEventId(line, "msg=Tasker.Task.Failed", out var failedEntry);
+        var blockingFailure = line.Contains("连接失败", StringComparison.Ordinal)
+            && !(line.Contains("连接失败，第 ", StringComparison.Ordinal)
+                && line.AsSpan().TrimEnd().EndsWith(" 次重试...", StringComparison.Ordinal));
+        string? startedWorkItemId = null, succeededWorkItemId = null, failedWorkItemId = null, failedEntry = null;
+        if (line.Contains(TaskEventPrefix, StringComparison.Ordinal))
+        {
+            startedWorkItemId = GetTaskEventId(line, TaskEventPrefix + "Starting", out _);
+            succeededWorkItemId = GetTaskEventId(line, TaskEventPrefix + "Succeeded", out _);
+            failedWorkItemId = GetTaskEventId(line, TaskEventPrefix + "Failed", out failedEntry);
+        }
         var internalErrorDetail = failedWorkItemId is not null && failedEntry is not null
-            && taskLabels.TryGetValue(failedEntry, out var label) ? label
+            && taskLabels.Value.TryGetValue(failedEntry, out var label) ? label
             : null;
         return new LogObservation(
             runCompleted,
@@ -135,24 +149,42 @@ public sealed class MaaEndAdapter : ProcessAutomationAdapter
 
         const string marker = "[details=";
         var details = line.IndexOf(marker, eventStart + eventMarker.Length, StringComparison.Ordinal);
-        var nextEvent = line.IndexOf("msg=Tasker.Task.", eventStart + eventMarker.Length, StringComparison.Ordinal);
+        var nextEvent = line.IndexOf(TaskEventPrefix, eventStart + eventMarker.Length, StringComparison.Ordinal);
         if (details < 0 || (nextEvent >= 0 && nextEvent < details)) return null;
 
-        var bytes = Encoding.UTF8.GetBytes(line[(details + marker.Length)..]);
-        var reader = new Utf8JsonReader(bytes);
+        var json = line.AsSpan(details + marker.Length);
+        var maximumBytes = Encoding.UTF8.GetMaxByteCount(json.Length);
+        byte[]? rented = null;
+        Span<byte> bytes = maximumBytes <= 1024 ? stackalloc byte[1024] : (rented = ArrayPool<byte>.Shared.Rent(maximumBytes));
         try
         {
-            using var document = JsonDocument.ParseValue(ref reader);
-            var suffix = bytes.AsSpan((int)reader.BytesConsumed).TrimStart(" \t"u8);
-            var root = document.RootElement;
-            if (suffix.IsEmpty || suffix[0] != (byte)']' || root.ValueKind != JsonValueKind.Object
-                || !root.TryGetProperty("task_id", out var taskId) || taskId.ValueKind != JsonValueKind.Number) return null;
-            var id = taskId.GetRawText();
-            if (!id.All(char.IsAsciiDigit)) return null;
-            if (root.TryGetProperty("entry", out var name) && name.ValueKind == JsonValueKind.String)
-                entry = name.GetString();
-            return entry == "MaaTaskerPostStop" ? null : $"Px{line[processIdStart..processIdEnd]}:{id}";
+            var payload = bytes[..Encoding.UTF8.GetBytes(json, bytes)];
+            var reader = new Utf8JsonReader(payload);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return null;
+
+            scoped ReadOnlySpan<byte> taskId = default;
+            scoped Utf8JsonReader entryValue = default;
+            while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+            {
+                var isTaskId = reader.ValueTextEquals("task_id"u8);
+                var isEntry = reader.ValueTextEquals("entry"u8);
+                if (!reader.Read()) return null;
+                if (isTaskId) taskId = reader.TokenType == JsonTokenType.Number ? reader.ValueSpan : default;
+                if (isEntry) entryValue = reader.TokenType == JsonTokenType.String ? reader : default;
+                reader.Skip();
+            }
+
+            var suffix = ((ReadOnlySpan<byte>)payload)[(int)reader.BytesConsumed..].TrimStart(" \t"u8);
+            if (reader.TokenType != JsonTokenType.EndObject || suffix.IsEmpty || suffix[0] != (byte)']'
+                || taskId.IsEmpty || taskId.ContainsAnyExceptInRange((byte)'0', (byte)'9')) return null;
+            entry = entryValue.TokenType == JsonTokenType.String ? entryValue.GetString() : null;
+            return entry == "MaaTaskerPostStop" ? null
+                : string.Concat("Px", line.AsSpan(processIdStart, processIdEnd - processIdStart), ":", Encoding.ASCII.GetString(taskId));
         }
         catch (JsonException) { return null; }
+        finally
+        {
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 }

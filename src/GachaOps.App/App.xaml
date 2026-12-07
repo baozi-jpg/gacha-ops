@@ -575,7 +575,7 @@
                             <ToggleButton Content="{TemplateBinding Header}"
                                           Style="{StaticResource TechnicalLogHeaderStyle}"
                                           IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}" />
-                            <Border x:Name="ExpandSite" MaxHeight="0" Opacity="0"
+                            <Border x:Name="ExpandSite" MaxHeight="0" Opacity="0" Visibility="Collapsed"
                                     ClipToBounds="True" IsEnabled="False" IsHitTestVisible="False">
                                 <Border.RenderTransform>
                                     <TranslateTransform Y="-6" />
@@ -585,6 +585,7 @@
                         </StackPanel>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsExpanded" Value="True">
+                                <Setter TargetName="ExpandSite" Property="Visibility" Value="Visible" />
                                 <Setter TargetName="ExpandSite" Property="IsEnabled" Value="True" />
                                 <Setter TargetName="ExpandSite" Property="IsHitTestVisible" Value="True" />
                             </Trigger>

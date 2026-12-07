@@ -122,12 +122,15 @@ public partial class MainWindow
         && left.NotificationsEnabled == right.NotificationsEnabled
         && left.NotifyBeforeScheduledRun == right.NotifyBeforeScheduledRun;
 
-    private void RefreshScheduledRegistration(bool settingsSaved = false)
+    private async Task RefreshScheduledRegistrationAsync(bool settingsSaved = false)
     {
+        var settings = _settings;
         _scheduleRegistration = null;
         try
         {
-            var registration = _synchronizeScheduledTasks(_settings);
+            var registration = settingsSaved ? _synchronizeScheduledTasks(settings)
+                : await Task.Run(() => _synchronizeScheduledTasks(settings));
+            if (_isClosing) return;
             if (registration.Failures.Count > 0)
             {
                 _scheduleRegistration = registration;
@@ -137,14 +140,14 @@ public partial class MainWindow
                     _crashLogStore.TryWrite($"ScheduledRegistration {failure.Task}", failure.Error);
                 return;
             }
-            if (_settings.ScheduledLaunchEnabled && ScheduledLaunch.SpacingBlock(_settings.DailySchedules) is { } conflict)
+            if (settings.ScheduledLaunchEnabled && ScheduledLaunch.SpacingBlock(settings.DailySchedules) is { } conflict)
             {
                 ScheduleStatusText.Text = $"定时已暂停：{conflict}";
                 return;
             }
             _scheduleRegistration = registration;
-            ScheduleStatusText.Text = _settings.ScheduledLaunchEnabled
-                ? (_settings.DailySchedules.Any(item => item.IsEnabled) ? "定时已启用，关闭程序后仍有效" : "尚无已启用的时刻")
+            ScheduleStatusText.Text = settings.ScheduledLaunchEnabled
+                ? (settings.DailySchedules.Any(item => item.IsEnabled) ? "定时已启用，关闭程序后仍有效" : "尚无已启用的时刻")
                 : "定时已停用";
         }
         catch (Exception exception) when (exception is COMException or UnauthorizedAccessException or InvalidOperationException or IOException

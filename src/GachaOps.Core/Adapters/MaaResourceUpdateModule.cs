@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.IO.Compression;
 using System.Net.Http.Headers;
@@ -17,6 +18,7 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
     private const long MaximumArchiveEntryLength = 256L * 1024 * 1024;
     private const long MaximumArchiveTotalLength = 2L * 1024 * 1024 * 1024;
     private const int CurrentSchemaVersion = 1;
+    private const int FileBufferSize = 64 * 1024;
     private static readonly TimeSpan MetadataRequestTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan ArchiveDownloadTimeout = TimeSpan.FromSeconds(45);
 
@@ -31,6 +33,8 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
     ];
 
     private static readonly HttpClient SharedClient = CreateClient();
+    private static readonly JsonSerializerOptions JsonOptions = SettingsStore.CreateJsonOptions();
+    private static readonly JsonSerializerOptions CompactJsonOptions = new(JsonOptions) { WriteIndented = false };
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase
         : StringComparer.Ordinal;
@@ -41,7 +45,6 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
     private readonly HttpClient _client;
     private readonly string _appDataRoot;
     private readonly Action<MaaResourceUpdateFaultPoint>? _faultInjector;
-    private readonly JsonSerializerOptions _jsonOptions = SettingsStore.CreateJsonOptions();
     private readonly SemaphoreSlim _transactionGate = new(1, 1);
 
     public MaaResourceUpdateModule(
@@ -614,9 +617,9 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
                     FileMode.CreateNew,
                     FileAccess.Write,
                     FileShare.None,
-                    bufferSize: 128 * 1024,
+                    bufferSize: 1,
                     FileOptions.Asynchronous | FileOptions.SequentialScan);
-                await source.CopyToAsync(destination, attemptCancellation.Token).ConfigureAwait(false);
+                await TransferAsync(source, destination, hash: null, attemptCancellation.Token).ConfigureAwait(false);
                 await destination.FlushAsync(attemptCancellation.Token).ConfigureAwait(false);
                 if (destination.Length == 0)
                 {
@@ -672,69 +675,77 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         CancellationToken cancellationToken)
     {
         var payloadRoot = Path.Combine(stagingRoot, "payload");
-        CreateDirectorySafe(payloadRoot);
+        var verifiedDirectories = new HashSet<string>(PathComparer);
+        CreateDirectorySafe(payloadRoot, verifiedDirectories);
         var manifest = new Dictionary<string, ResourceManifestEntry>(PathComparer);
         string? archiveRoot = null;
         long declaredTotalLength = 0;
         var entryCount = 0;
-        var buffer = new byte[128 * 1024];
-
         using var archive = ZipFile.OpenRead(archivePath);
-        foreach (var entry in archive.Entries)
+        var buffer = ArrayPool<byte>.Shared.Rent(FileBufferSize);
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            entryCount++;
-            if (entryCount > MaximumArchiveEntries)
+            foreach (var entry in archive.Entries)
             {
-                throw new InvalidDataException("MAA 官方资源归档文件数量超过安全上限。");
-            }
+                cancellationToken.ThrowIfCancellationRequested();
+                entryCount++;
+                if (entryCount > MaximumArchiveEntries)
+                {
+                    throw new InvalidDataException("MAA 官方资源归档文件数量超过安全上限。");
+                }
 
-            var parts = ValidateArchiveEntry(entry);
-            archiveRoot ??= parts[0];
-            if (!string.Equals(archiveRoot, parts[0], StringComparison.Ordinal))
-            {
-                throw new InvalidDataException("MAA 官方资源归档包含多个根目录。");
-            }
+                var parts = ValidateArchiveEntry(entry);
+                archiveRoot ??= parts[0];
+                if (!string.Equals(archiveRoot, parts[0], StringComparison.Ordinal))
+                {
+                    throw new InvalidDataException("MAA 官方资源归档包含多个根目录。");
+                }
 
-            if (parts.Length < 3
-                || !string.Equals(parts[1], "resource", StringComparison.OrdinalIgnoreCase)
-                || string.IsNullOrEmpty(entry.Name))
-            {
-                continue;
-            }
+                if (parts.Length < 3
+                    || !string.Equals(parts[1], "resource", StringComparison.OrdinalIgnoreCase)
+                    || string.IsNullOrEmpty(entry.Name))
+                {
+                    continue;
+                }
 
-            var relativePath = string.Join(Path.DirectorySeparatorChar, parts.Skip(2));
-            if (string.Equals(relativePath, ".gitignore", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
+                var relativePath = string.Join(Path.DirectorySeparatorChar, parts.Skip(2));
+                if (string.Equals(relativePath, ".gitignore", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
 
-            if (entry.Length < 0 || entry.Length > MaximumArchiveEntryLength)
-            {
-                throw new InvalidDataException($"MAA 资源文件大小异常：{relativePath}");
-            }
+                if (entry.Length < 0 || entry.Length > MaximumArchiveEntryLength)
+                {
+                    throw new InvalidDataException($"MAA 资源文件大小异常：{relativePath}");
+                }
 
-            declaredTotalLength = checked(declaredTotalLength + entry.Length);
-            if (declaredTotalLength > MaximumArchiveTotalLength)
-            {
-                throw new InvalidDataException("MAA 官方资源归档解压后大小超过安全上限。");
-            }
+                declaredTotalLength = checked(declaredTotalLength + entry.Length);
+                if (declaredTotalLength > MaximumArchiveTotalLength)
+                {
+                    throw new InvalidDataException("MAA 官方资源归档解压后大小超过安全上限。");
+                }
 
-            if (manifest.ContainsKey(relativePath))
-            {
-                throw new InvalidDataException($"MAA 官方资源归档包含重复路径：{relativePath}");
-            }
+                if (manifest.ContainsKey(relativePath))
+                {
+                    throw new InvalidDataException($"MAA 官方资源归档包含重复路径：{relativePath}");
+                }
 
-            var payloadPath = CombineUnderRoot(payloadRoot, relativePath);
-            var parent = Path.GetDirectoryName(payloadPath)
-                ?? throw new InvalidDataException($"MAA 资源路径缺少父目录：{relativePath}");
-            CreateDirectorySafe(parent);
-            await using var source = entry.Open();
-            await using var destination = new FileStream(payloadPath, FileMode.CreateNew, FileAccess.Write,
-                FileShare.None, buffer.Length, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            var sha256 = await CopyArchiveEntryAsync(source, destination, entry.Length, buffer, cancellationToken)
-                .ConfigureAwait(false);
-            manifest.Add(relativePath, new ResourceManifestEntry(relativePath, sha256, entry.Length));
+                var payloadPath = CombineUnderRoot(payloadRoot, relativePath);
+                var parent = Path.GetDirectoryName(payloadPath)
+                    ?? throw new InvalidDataException($"MAA 资源路径缺少父目录：{relativePath}");
+                CreateDirectorySafe(parent, verifiedDirectories);
+                _ = RegularFileExistsSafe(payloadPath, verifyAncestors: false);
+                await using var source = entry.Open();
+                await using var destination = new FileStream(payloadPath, FileMode.CreateNew, FileAccess.Write,
+                    FileShare.None, bufferSize: 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                var sha256 = await CopyArchiveEntryAsync(source, destination, entry.Length, buffer, cancellationToken)
+                    .ConfigureAwait(false);
+                manifest.Add(relativePath, new ResourceManifestEntry(relativePath, sha256, entry.Length));
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
 
         foreach (var required in RequiredResourceFiles)
@@ -765,7 +776,8 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var remaining = expectedLength;
         int read;
-        while ((read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+        var memory = buffer.AsMemory(0, Math.Min(buffer.Length, FileBufferSize));
+        while ((read = await source.ReadAsync(memory, cancellationToken).ConfigureAwait(false)) > 0)
         {
             if (read > remaining) throw new InvalidDataException("MAA 资源文件超过声明的解压长度。");
             await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
@@ -781,49 +793,47 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         IReadOnlyList<ResourceManifestEntry> packageManifest,
         CancellationToken cancellationToken)
     {
-        var changed = new List<ResourceManifestEntry>();
-        foreach (var expected in packageManifest)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var destinationPath = CombineUnderRoot(layout.ResourceRoot, expected.RelativePath);
-            if (!RegularFileExistsSafe(destinationPath))
+        var changed = new bool[packageManifest.Count];
+        await Parallel.ForEachAsync(Enumerable.Range(0, changed.Length), ResourceScanOptions(cancellationToken),
+            async (index, token) =>
             {
-                changed.Add(expected);
-                continue;
-            }
+                var expected = packageManifest[index];
+                var destinationPath = CombineUnderRoot(layout.ResourceRoot, expected.RelativePath);
+                if (!RegularFileExistsSafe(destinationPath) || new FileInfo(destinationPath).Length != expected.Length)
+                {
+                    changed[index] = true;
+                    return;
+                }
 
-            var length = new FileInfo(destinationPath).Length;
-            if (length != expected.Length)
-            {
-                changed.Add(expected);
-                continue;
-            }
+                var actual = await ComputeFileHashAsync(destinationPath, token, verifyPath: false).ConfigureAwait(false);
+                changed[index] = actual.Length != expected.Length
+                    || !string.Equals(actual.Sha256, expected.Sha256, StringComparison.OrdinalIgnoreCase);
+            }).ConfigureAwait(false);
 
-            var actual = await ComputeFileHashAsync(destinationPath, cancellationToken)
-                .ConfigureAwait(false);
-            if (!string.Equals(actual.Sha256, expected.Sha256, StringComparison.OrdinalIgnoreCase))
-            {
-                changed.Add(expected);
-            }
-        }
-
-        return changed;
+        return packageManifest.Where((_, index) => changed[index]).ToArray();
     }
+
+    private static ParallelOptions ResourceScanOptions(CancellationToken cancellationToken) => new()
+    {
+        CancellationToken = cancellationToken,
+        MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8)
+    };
 
     private async Task PrepareSnapshotAsync(
         MaaInstallationLayout layout,
         MaaResourceTransaction transaction,
         CancellationToken cancellationToken)
     {
-        CreateDirectorySafe(layout.RollbackRoot);
+        var verifiedDirectories = new HashSet<string>(PathComparer);
+        CreateDirectorySafe(layout.RollbackRoot, verifiedDirectories);
         if (DirectoryExistsSafe(transaction.CandidateSnapshotPath))
         {
             throw new InvalidDataException("MAA 资源候选回滚快照已存在。");
         }
 
-        CreateDirectorySafe(transaction.CandidateSnapshotPath);
+        CreateDirectorySafe(transaction.CandidateSnapshotPath, verifiedDirectories);
         var backupFilesRoot = Path.Combine(transaction.CandidateSnapshotPath, "files");
-        CreateDirectorySafe(backupFilesRoot);
+        CreateDirectorySafe(backupFilesRoot, verifiedDirectories);
         var snapshotEntries = new List<SnapshotEntry>();
         foreach (var target in GetChangedManifest(transaction))
         {
@@ -835,13 +845,9 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
                 continue;
             }
 
-            EnsureNoReparsePoint(destinationPath);
             var backupPath = CombineUnderRoot(backupFilesRoot, target.RelativePath);
-            var parent = Path.GetDirectoryName(backupPath)
-                ?? throw new InvalidDataException("MAA 回滚文件缺少父目录。");
-            CreateDirectorySafe(parent);
-            await CopyFileAsync(destinationPath, backupPath, cancellationToken).ConfigureAwait(false);
-            var backup = await ComputeFileHashAsync(backupPath, cancellationToken).ConfigureAwait(false);
+            var backup = await CopySnapshotFileAsync(destinationPath, backupPath, verifiedDirectories, cancellationToken)
+                .ConfigureAwait(false);
             snapshotEntries.Add(new SnapshotEntry(
                 target.RelativePath,
                 true,
@@ -855,15 +861,9 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         if (previousStateExisted)
         {
             var metadataRoot = Path.Combine(transaction.CandidateSnapshotPath, "metadata");
-            CreateDirectorySafe(metadataRoot);
             var backupStatePath = Path.Combine(metadataRoot, "installation-state.json");
-            await CopyFileAsync(
-                layout.InstallationStatePath,
-                backupStatePath,
-                cancellationToken).ConfigureAwait(false);
-            var backupState = await ComputeFileHashAsync(
-                backupStatePath,
-                cancellationToken).ConfigureAwait(false);
+            var backupState = await CopySnapshotFileAsync(
+                layout.InstallationStatePath, backupStatePath, verifiedDirectories, cancellationToken).ConfigureAwait(false);
             previousStateSha256 = backupState.Sha256;
             previousStateLength = backupState.Length;
         }
@@ -894,6 +894,7 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         MaaInstallationLayout layout,
         MaaResourceTransaction transaction)
     {
+        var verifiedDirectories = new HashSet<string>(PathComparer);
         var ordered = GetChangedManifest(transaction)
             .OrderBy(item => string.Equals(item.RelativePath, "version.json", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
             .ThenBy(item => item.RelativePath, PathComparer);
@@ -904,7 +905,8 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
             await ReplaceFileAtomicallyAsync(
                 sourcePath,
                 destinationPath,
-                transaction.TransactionId).ConfigureAwait(false);
+                transaction.TransactionId,
+                verifiedDirectories).ConfigureAwait(false);
             InvokeFault(MaaResourceUpdateFaultPoint.AfterResourceFileWrite);
         }
     }
@@ -914,21 +916,32 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         MaaResourceTransaction transaction,
         CancellationToken cancellationToken)
     {
-        foreach (var expected in GetChangedManifest(transaction))
-        {
-            var path = CombineUnderRoot(layout.ResourceRoot, expected.RelativePath);
-            if (!RegularFileExistsSafe(path))
+        var manifest = GetChangedManifest(transaction);
+        var failures = new VerificationFailure[manifest.Count];
+        await Parallel.ForEachAsync(Enumerable.Range(0, failures.Length), ResourceScanOptions(cancellationToken),
+            async (index, token) =>
             {
-                throw new InvalidDataException($"MAA 资源部署后缺少文件：{expected.RelativePath}");
-            }
+                var expected = manifest[index];
+                var path = CombineUnderRoot(layout.ResourceRoot, expected.RelativePath);
+                if (!RegularFileExistsSafe(path))
+                {
+                    failures[index] = VerificationFailure.Missing;
+                    return;
+                }
 
-            EnsureNoReparsePoint(path);
-            var actual = await ComputeFileHashAsync(path, cancellationToken).ConfigureAwait(false);
-            if (!string.Equals(actual.Sha256, expected.Sha256, StringComparison.OrdinalIgnoreCase)
-                || actual.Length != expected.Length)
-            {
-                throw new InvalidDataException($"MAA 资源部署后哈希不匹配：{expected.RelativePath}");
-            }
+                var actual = await ComputeFileHashAsync(path, token, verifyPath: false).ConfigureAwait(false);
+                if (actual.Length != expected.Length
+                    || !string.Equals(actual.Sha256, expected.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    failures[index] = VerificationFailure.HashMismatch;
+                }
+            }).ConfigureAwait(false);
+        for (var index = 0; index < failures.Length; index++)
+        {
+            if (failures[index] == VerificationFailure.Missing)
+                throw new InvalidDataException($"MAA 资源部署后缺少文件：{manifest[index].RelativePath}");
+            if (failures[index] == VerificationFailure.HashMismatch)
+                throw new InvalidDataException($"MAA 资源部署后哈希不匹配：{manifest[index].RelativePath}");
         }
 
         var version = ReadResourceVersion(layout.VersionPath);
@@ -964,6 +977,7 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
                 .ConfigureAwait(false);
             ValidateSnapshotForTransaction(layout, transaction, snapshot);
             var backupFilesRoot = Path.Combine(transaction.SnapshotPath, "files");
+            var verifiedDirectories = new HashSet<string>(PathComparer);
             foreach (var entry in snapshot.Entries)
             {
                 var destinationPath = CombineUnderRoot(layout.ResourceRoot, entry.RelativePath);
@@ -982,7 +996,8 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
                     await ReplaceFileAtomicallyAsync(
                         backupPath,
                         destinationPath,
-                        transaction.TransactionId).ConfigureAwait(false);
+                        transaction.TransactionId,
+                        verifiedDirectories).ConfigureAwait(false);
                 }
                 else if (RegularFileExistsSafe(destinationPath))
                 {
@@ -1012,7 +1027,8 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
                 await ReplaceFileAtomicallyAsync(
                     previousStatePath,
                     layout.InstallationStatePath,
-                    transaction.TransactionId).ConfigureAwait(false);
+                    transaction.TransactionId,
+                    verifiedDirectories).ConfigureAwait(false);
             }
             else
             {
@@ -1325,8 +1341,7 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
             Error = error,
             RecordedAt = DateTimeOffset.UtcNow
         };
-        var compactOptions = new JsonSerializerOptions(_jsonOptions) { WriteIndented = false };
-        var line = JsonSerializer.Serialize(entry, compactOptions) + Environment.NewLine;
+        var line = JsonSerializer.Serialize(entry, CompactJsonOptions) + Environment.NewLine;
         await using var stream = new FileStream(
             layout.AuditPath,
             FileMode.Append,
@@ -1355,7 +1370,7 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         }
     }
 
-    private async Task<T> ReadJsonAsync<T>(string path, CancellationToken cancellationToken)
+    private static async Task<T> ReadJsonAsync<T>(string path, CancellationToken cancellationToken)
     {
         EnsureNoReparsePoint(path);
         await using var stream = new FileStream(
@@ -1365,12 +1380,12 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
             FileShare.Read,
             bufferSize: 16 * 1024,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
-        return await JsonSerializer.DeserializeAsync<T>(stream, _jsonOptions, cancellationToken)
+        return await JsonSerializer.DeserializeAsync<T>(stream, JsonOptions, cancellationToken)
             .ConfigureAwait(false)
             ?? throw new InvalidDataException($"JSON 文件为空：{path}");
     }
 
-    private async Task WriteJsonAtomicAsync<T>(
+    private static async Task WriteJsonAtomicAsync<T>(
         string path,
         T value,
         CancellationToken cancellationToken)
@@ -1389,9 +1404,9 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
                              bufferSize: 16 * 1024,
                              FileOptions.Asynchronous | FileOptions.WriteThrough))
             {
-                await JsonSerializer.SerializeAsync(stream, value, _jsonOptions, cancellationToken)
+                await JsonSerializer.SerializeAsync(stream, value, JsonOptions, cancellationToken)
                     .ConfigureAwait(false);
-                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
                 stream.Flush(flushToDisk: true);
             }
 
@@ -1405,62 +1420,85 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         }
     }
 
-    private static async Task CopyFileAsync(
+    private static async Task<FileHash> CopySnapshotFileAsync(
         string sourcePath,
         string destinationPath,
+        HashSet<string> verifiedDirectories,
+        CancellationToken cancellationToken)
+    {
+        var parent = Path.GetDirectoryName(destinationPath)
+            ?? throw new InvalidDataException("MAA 回滚文件缺少父目录。");
+        CreateDirectorySafe(parent, verifiedDirectories);
+        _ = RegularFileExistsSafe(destinationPath, verifyAncestors: false);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var length = await CopyFileAsync(sourcePath, destinationPath, hash, flushToDisk: false, cancellationToken)
+            .ConfigureAwait(false);
+        return new FileHash(Convert.ToHexString(hash.GetHashAndReset()), length);
+    }
+
+    private static async Task<long> CopyFileAsync(
+        string sourcePath,
+        string destinationPath,
+        IncrementalHash? hash,
+        bool flushToDisk,
         CancellationToken cancellationToken)
     {
         EnsureNoReparsePoint(sourcePath);
-        var destinationDirectory = Path.GetDirectoryName(destinationPath)
-            ?? throw new InvalidDataException("复制目标文件缺少父目录。");
-        CreateDirectorySafe(destinationDirectory);
-        await using var source = new FileStream(
-            sourcePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            bufferSize: 128 * 1024,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        await using var destination = new FileStream(
-            destinationPath,
-            FileMode.CreateNew,
-            FileAccess.Write,
-            FileShare.None,
-            bufferSize: 128 * 1024,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        await source.CopyToAsync(destination, cancellationToken).ConfigureAwait(false);
-        await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
+        await using var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+            bufferSize: 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        await using var destination = new FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write,
+            FileShare.None, bufferSize: 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var length = await TransferAsync(source, destination, hash, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (flushToDisk) destination.Flush(flushToDisk: true);
+        else await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
+        return length;
+    }
+
+    private static async Task<long> TransferAsync(
+        Stream source,
+        Stream? destination,
+        IncrementalHash? hash,
+        CancellationToken cancellationToken)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(FileBufferSize);
+        try
+        {
+            long length = 0;
+            var memory = buffer.AsMemory(0, FileBufferSize);
+            while (await source.ReadAsync(memory, cancellationToken).ConfigureAwait(false) is var read && read > 0)
+            {
+                if (destination is not null)
+                    await destination.WriteAsync(memory[..read], cancellationToken).ConfigureAwait(false);
+                hash?.AppendData(buffer, 0, read);
+                length += read;
+            }
+            return length;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private static async Task ReplaceFileAtomicallyAsync(
         string sourcePath,
         string destinationPath,
-        string transactionId)
+        string transactionId,
+        HashSet<string>? verifiedDirectories = null)
     {
         var parent = Path.GetDirectoryName(destinationPath)
             ?? throw new InvalidDataException("MAA 资源目标文件缺少父目录。");
-        CreateDirectorySafe(parent);
-        if (RegularFileExistsSafe(destinationPath))
-        {
-            EnsureNoReparsePoint(destinationPath);
-        }
+        CreateDirectorySafe(parent, verifiedDirectories);
+        _ = RegularFileExistsSafe(destinationPath, verifyAncestors: false);
 
         var temporaryPath = string.Concat(destinationPath, $".gachaops-{transactionId}.tmp");
         DeleteFileIfExists(temporaryPath);
         try
         {
-            await CopyFileAsync(sourcePath, temporaryPath, CancellationToken.None).ConfigureAwait(false);
-            await using (var stream = new FileStream(
-                             temporaryPath,
-                             FileMode.Open,
-                             FileAccess.ReadWrite,
-                             FileShare.None,
-                             bufferSize: 1,
-                             FileOptions.WriteThrough))
-            {
-                stream.Flush(flushToDisk: true);
-            }
-
+            await CopyFileAsync(sourcePath, temporaryPath, hash: null, flushToDisk: true, CancellationToken.None)
+                .ConfigureAwait(false);
+            _ = RegularFileExistsSafe(destinationPath, verifyAncestors: false);
             File.Move(temporaryPath, destinationPath, overwrite: true);
         }
         catch
@@ -1472,26 +1510,14 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
 
     private static async Task<FileHash> ComputeFileHashAsync(
         string path,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool verifyPath = true)
     {
-        EnsureNoReparsePoint(path);
-        await using var stream = new FileStream(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            bufferSize: 128 * 1024,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        if (verifyPath) EnsureNoReparsePoint(path);
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            bufferSize: 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[128 * 1024];
-        long length = 0;
-        while (await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false) is var read
-               && read > 0)
-        {
-            hash.AppendData(buffer.AsSpan(0, read));
-            length += read;
-        }
-
+        var length = await TransferAsync(stream, destination: null, hash, cancellationToken).ConfigureAwait(false);
         return new FileHash(Convert.ToHexString(hash.GetHashAndReset()), length);
     }
 
@@ -1711,7 +1737,7 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         }
     }
 
-    private static bool RegularFileExistsSafe(string path)
+    private static bool RegularFileExistsSafe(string path, bool verifyAncestors = true)
     {
         if (!TryGetPathAttributes(path, out var attributes))
         {
@@ -1728,7 +1754,7 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
             throw new InvalidDataException($"预期文件的位置被目录占用：{path}");
         }
 
-        EnsureNoReparsePoint(path);
+        if (verifyAncestors) EnsureNoReparsePoint(path);
         return true;
     }
 
@@ -1768,45 +1794,51 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         }
     }
 
-    private static void CreateDirectorySafe(string path)
+    private static void CreateDirectorySafe(string path, HashSet<string>? verifiedDirectories = null)
     {
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
         {
             throw new InvalidDataException($"目录必须是绝对路径：{path}");
         }
 
-        var fullPath = Path.GetFullPath(path);
+        var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        if (verifiedDirectories?.Contains(fullPath) == true) return;
+
         var root = Path.GetPathRoot(fullPath)
             ?? throw new InvalidDataException($"目录没有磁盘根路径：{path}");
         var current = Path.TrimEndingDirectorySeparator(root);
-        EnsureNoReparsePoint(current);
-        var relative = Path.GetRelativePath(root, fullPath);
-        foreach (var segment in relative.Split(
-                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
-                     StringSplitOptions.RemoveEmptyEntries))
+        if (verifiedDirectories?.Contains(current) != true)
         {
-            var next = Path.Combine(current, segment);
-            if (TryGetPathAttributes(next, out var attributes))
+            VerifyDirectory(current);
+            verifiedDirectories?.Add(current);
+        }
+
+        var relative = fullPath.AsSpan(root.Length);
+        while (!relative.IsEmpty)
+        {
+            var separator = relative.IndexOfAny(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var segment = separator < 0 ? relative : relative[..separator];
+            current = Path.Join(current.AsSpan(), segment);
+            if (verifiedDirectories?.Contains(current) != true)
             {
-                if ((attributes & FileAttributes.ReparsePoint) != 0)
-                {
-                    throw new InvalidDataException($"目录路径包含不允许的重解析点：{next}");
-                }
-
-                if ((attributes & FileAttributes.Directory) == 0)
-                {
-                    throw new IOException($"无法创建目录，路径已被文件占用：{next}");
-                }
-
-                EnsureNoReparsePoint(next);
-                current = next;
-                continue;
+                VerifyDirectory(current);
+                verifiedDirectories?.Add(current);
             }
+            if (separator < 0) break;
+            relative = relative[(separator + 1)..];
+        }
 
-            EnsureNoReparsePoint(current);
-            Directory.CreateDirectory(next);
-            EnsureNoReparsePoint(next);
-            current = next;
+        static void VerifyDirectory(string directory)
+        {
+            if (!TryGetPathAttributes(directory, out var attributes))
+            {
+                Directory.CreateDirectory(directory);
+                attributes = File.GetAttributes(directory);
+            }
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException($"目录路径包含不允许的重解析点：{directory}");
+            if ((attributes & FileAttributes.Directory) == 0)
+                throw new IOException($"无法创建目录，路径已被文件占用：{directory}");
         }
     }
 
@@ -2079,6 +2111,13 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
     private sealed record ResourceVersion(string Value, DateTimeOffset Timestamp);
 
     private sealed record FileHash(string Sha256, long Length);
+
+    private enum VerificationFailure : byte
+    {
+        None,
+        Missing,
+        HashMismatch
+    }
 
     private sealed record ArchivePackage(
         string PayloadRoot,

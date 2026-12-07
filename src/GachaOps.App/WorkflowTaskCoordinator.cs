@@ -1,8 +1,10 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Threading;
 using GachaOps.Core.Models;
 using GachaOps.Core.Services;
 
@@ -112,14 +114,18 @@ internal sealed class WorkflowTaskCoordinator
                 _ => throw new ArgumentOutOfRangeException(nameof(row.ToolId), row.ToolId, null)
             };
             row.Profile = profile;
-            row.Icon = ToolIconLoader.Load(path);
+            _ = row.UpdateIconAsync(path);
         }
     }
 
     public void ApplyStatus(ToolStatusUpdate update)
     {
-        var row = Rows.FirstOrDefault(item => item.ToolId == update.ToolId);
-        row?.ApplyStatus(update);
+        foreach (var row in Rows)
+        {
+            if (row.ToolId != update.ToolId) continue;
+            row.ApplyStatus(update);
+            break;
+        }
     }
 
     public void UpdateDurations(DateTimeOffset now)
@@ -171,19 +177,19 @@ internal sealed class WorkflowTaskCoordinator
 
 internal sealed class WorkflowTaskRow : INotifyPropertyChanged
 {
+    private readonly Dispatcher _dispatcher = Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
     private bool _isEnabled;
     private int _channel;
     private string _profile = string.Empty;
+    private string _iconPath = string.Empty;
     private ImageSource? _icon;
+    private Task<ImageSource?>? _iconLoad;
     private string _status = "空闲";
     private string _message = string.Empty;
     private string _duration = string.Empty;
-    private Brush _statusBackground = new SolidColorBrush(
-        RunStatePresentation.StateBackgroundColor(RunState.Idle));
-    private Brush _statusBorder = new SolidColorBrush(
-        RunStatePresentation.StateBorderColor(RunState.Idle));
-    private Brush _statusDotBrush = new SolidColorBrush(
-        RunStatePresentation.StateAccentColor(RunState.Idle));
+    private Brush _statusBackground = RunStatePresentation.StateBackgroundBrush(RunState.Idle);
+    private Brush _statusBorder = RunStatePresentation.StateBorderBrush(RunState.Idle);
+    private Brush _statusDotBrush = RunStatePresentation.StateAccentBrush(RunState.Idle);
     private Brush _statusForeground = RunStatePresentation.StateTextBrush(RunState.Idle);
     private DateTimeOffset? _startedAt;
     private bool _isWorkflowEditable = true;
@@ -247,6 +253,54 @@ internal sealed class WorkflowTaskRow : INotifyPropertyChanged
     {
         get => _icon;
         set => SetField(ref _icon, value);
+    }
+
+    public bool HasActiveDuration => _startedAt.HasValue;
+
+    public Task UpdateIconAsync(string path)
+    {
+        var normalizedPath = path?.Trim() ?? string.Empty;
+        if (string.Equals(normalizedPath, _iconPath, StringComparison.OrdinalIgnoreCase)
+            && (_icon is not null || _iconLoad is not null))
+        {
+            return Task.CompletedTask;
+        }
+
+        _iconPath = normalizedPath;
+        var load = ToolIconLoader.LoadAsync(normalizedPath);
+        _iconLoad = load;
+        if (load.IsCompletedSuccessfully)
+        {
+            _iconLoad = null;
+            Icon = load.Result;
+            return Task.CompletedTask;
+        }
+
+        Icon = null;
+        return ApplyIconWhenLoadedAsync(load);
+    }
+
+    private async Task ApplyIconWhenLoadedAsync(Task<ImageSource?> load)
+    {
+        ImageSource? icon = null;
+        try
+        {
+            icon = await load.ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            Trace.TraceError("Failed to load a workflow task icon: {0}", error);
+        }
+
+        void ApplyIcon()
+        {
+            if (!ReferenceEquals(load, _iconLoad)) return;
+            _iconLoad = null;
+            Icon = icon;
+        }
+
+        if (_dispatcher.CheckAccess()) ApplyIcon();
+        else await _dispatcher.BeginInvoke(DispatcherPriority.Normal, (Action)ApplyIcon).Task.ConfigureAwait(false);
     }
 
     public string Status
@@ -350,9 +404,9 @@ internal sealed class WorkflowTaskRow : INotifyPropertyChanged
         var isAlreadyRunning = RunStatePresentation.IsAlreadyRunning(update);
         Status = RunStatePresentation.StateName(update);
         Message = RunStatePresentation.TaskCardMessage(update);
-        StatusBackground = new SolidColorBrush(RunStatePresentation.StateBackgroundColor(update.State));
-        StatusBorder = new SolidColorBrush(RunStatePresentation.StateBorderColor(update.State));
-        StatusDotBrush = new SolidColorBrush(RunStatePresentation.StateAccentColor(update.State));
+        StatusBackground = RunStatePresentation.StateBackgroundBrush(update.State);
+        StatusBorder = RunStatePresentation.StateBorderBrush(update.State);
+        StatusDotBrush = RunStatePresentation.StateAccentBrush(update.State);
         StatusForeground = RunStatePresentation.StateTextBrush(update.State);
         IsRunning = update.State == RunState.Running;
         IsQueued = update.State == RunState.Queued;

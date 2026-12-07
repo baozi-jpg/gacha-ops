@@ -83,9 +83,8 @@ public partial class App : Application
 
         try
         {
-            _crashLogStore.TryPrune();
             base.OnStartup(e);
-            var loadResult = new SettingsStore().LoadAsync().GetAwaiter().GetResult();
+            var loadResult = await new SettingsStore().LoadAsync();
             var settings = loadResult.Settings;
             // Capture before Show/Activate; our own window must not manufacture permission.
             var initialForegroundBlock = request is null ? null : ScheduledDesktopGuard.Check();
@@ -99,6 +98,7 @@ public partial class App : Application
 
             mainWindow.Show();
             ShutdownMode = ShutdownMode.OnMainWindowClose;
+            _ = Task.Run(_crashLogStore.TryPrune);
             _pipeListener = ScheduledInstancePipe.ListenAsync(PipeName, incoming => Dispatcher.BeginInvoke(() =>
             {
                 if (!_pipeCancellation.IsCancellationRequested)
