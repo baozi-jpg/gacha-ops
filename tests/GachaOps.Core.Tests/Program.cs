@@ -75,6 +75,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Bark 超时包含响应正文且取消有界", BarkTimeoutAndCancellationAsync),
     ("通知结果日志脱敏及写入失败隔离", NotificationJournalAsync),
     ("双渠道迁移保存移除及设置优先级", NotificationChannelsRoundTripAsync),
+    ("Bark 和 ntfy 旧明文迁移及不可解密凭据恢复", NotificationCredentialMigrationAsync),
     ("ntfy JSON 发布与可选 Bearer 令牌", NtfyRequestAsync),
     ("双渠道独立开关测试与失败隔离", NotificationChannelsIsolationAsync),
     ("ntfy 输入响应和错误日志不泄漏凭据", NtfyFailuresAsync),
@@ -85,6 +86,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("通知区分实际启动并合并失败和跳过项", NotificationSummaryTests.MixedAsync),
     ("完成通知精简且保留更新警告和完整证据", NotificationSummaryTests.WarningsAsync),
     ("通知短原因覆盖定时及工具边界且不外发诊断", NotificationSummaryTests.ReasonsAsync),
+    ("反馈摘要只复制所选历史的固定字段", NotificationSummaryTests.FeedbackAsync),
     ("联网失败后安装不安全时不启动其他更新", UnsafeInstallationBlocksOtherUpdatesAsync),
     ("任一预检失败立即阻止整轮准备", PreparationFailureBlocksWholeWorkflowAsync),
     ("未勾选的三个工具均能提前阻止准备", UnselectedRunningToolBlocksPreparationAsync),
@@ -586,6 +588,66 @@ static async Task NotificationChannelsRoundTripAsync()
     invalid.Normalize();
     Assert.Equal("invalid-private-address", invalid.Bark!.DeviceKey, "异常旧数据保留在遮罩字段");
     Assert.Equal("", invalid.Bark.ServerAddress, "不猜测异常旧地址的目标");
+}
+
+static async Task NotificationCredentialMigrationAsync()
+{
+    using var area = TestArea.Create();
+    var store = new SettingsStore(area.Root);
+    await File.WriteAllTextAsync(store.SettingsPath, """
+        {"NotificationsEnabled":true,"Bark":{"IsEnabled":true,"ServerAddress":"https://bark.invalid","DeviceKey":"legacy-device"},
+         "Ntfy":{"IsEnabled":true,"ServerAddress":"https://ntfy.invalid","Topic":"test","AccessToken":"legacy-token"}}
+        """);
+    var settings = (await store.LoadAsync()).Settings;
+    Assert.Equal("legacy-device", settings.Bark!.DeviceKey, "旧 Bark 密钥可用");
+    Assert.Equal("legacy-token", settings.Ntfy!.AccessToken, "旧 ntfy 令牌可用");
+    await store.SaveAsync(settings);
+    var json = await File.ReadAllTextAsync(store.SettingsPath);
+    using var saved = JsonDocument.Parse(json);
+    Assert.False(saved.RootElement.GetProperty("Bark").TryGetProperty("DeviceKey", out _)
+        || saved.RootElement.GetProperty("Ntfy").TryGetProperty("AccessToken", out _)
+        || json.Contains("legacy-device") || json.Contains("legacy-token"), "保存后只保留密文");
+    settings = (await store.LoadAsync()).Settings;
+    Assert.Equal("legacy-device", settings.Bark!.DeviceKey, "Bark 当前用户解密");
+    Assert.Equal("legacy-token", settings.Ntfy!.AccessToken, "ntfy 当前用户解密");
+
+    await File.WriteAllTextAsync(store.SettingsPath, """
+        {"NotificationsEnabled":true,
+         "Bark":{"IsEnabled":true,"ServerAddress":"https://bark.invalid","ProtectedDeviceKey":"invalid-bark","DeviceKey":"old-key"},
+         "Ntfy":{"IsEnabled":true,"ServerAddress":"https://ntfy.invalid","Topic":"test","ProtectedAccessToken":"invalid-ntfy","AccessToken":"old-token"}}
+        """);
+    settings = (await store.LoadAsync()).Settings;
+    Assert.True(settings.Bark is { CredentialUnavailable: true, DeviceKey: "" }
+        && settings.Ntfy is { CredentialUnavailable: true, AccessToken: "" }, "坏密文不能回退旧明文");
+    settings.MinimizeOnStartup = true;
+    await store.SaveAsync(settings);
+    settings = (await store.LoadAsync()).Settings;
+    Assert.True(settings.Bark is { ProtectedDeviceKey: "invalid-bark", CredentialUnavailable: true }
+        && settings.Ntfy is { ProtectedAccessToken: "invalid-ntfy", CredentialUnavailable: true }, "改其他设置保留坏密文");
+
+    using var client = new HttpClient(new NotificationTestHandler((request, _) =>
+    {
+        Assert.Equal("bark.invalid", request.RequestUri!.Host, "仅恢复后的 Bark 可发送");
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"code":200}""") });
+    }));
+    var sender = new NotificationService(client);
+    var result = await sender.SendAsync(settings, RunNotificationKind.Test, "测试", "内容");
+    Assert.True(result.Deliveries is [{ Error: "设备密钥无法解密，请重新填写" }, { Error: "访问令牌无法解密，请重新填写" }],
+        "不可解密时两个渠道均在发送前失败");
+    settings.Bark = settings.Bark! with { DeviceKey = "replacement-key" };
+    await store.SaveAsync(settings);
+    settings = (await store.LoadAsync()).Settings;
+    result = await sender.SendAsync(settings, RunNotificationKind.Test, "测试", "内容");
+    Assert.True(result.Deliveries is [{ Sent: true }, { Error: "访问令牌无法解密，请重新填写" }],
+        "重填 Bark 后独立恢复，ntfy 不降级匿名发送");
+    settings.Ntfy = settings.Ntfy! with { AccessToken = "replacement-token" };
+    await store.SaveAsync(settings);
+    Assert.True((await store.LoadAsync()).Settings.Ntfy is { CredentialUnavailable: false, AccessToken: "replacement-token" },
+        "重填 ntfy 后可解密");
+    settings.Ntfy = settings.Ntfy with { AccessToken = "" };
+    await store.SaveAsync(settings);
+    Assert.True((await store.LoadAsync()).Settings.Ntfy is { CredentialUnavailable: false, ProtectedAccessToken: "", AccessToken: "" },
+        "主动清空可用令牌恢复匿名配置");
 }
 
 static async Task NotificationChannelSnapshotsAsync()

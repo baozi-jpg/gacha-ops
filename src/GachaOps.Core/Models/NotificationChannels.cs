@@ -36,7 +36,11 @@ public sealed record BarkNotificationSettings
 {
     public bool IsEnabled { get; init; } = true;
     public string ServerAddress { get; init; } = "https://api.day.app";
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWriting)]
     public string DeviceKey { get; init; } = string.Empty;
+    public string ProtectedDeviceKey { get; init; } = string.Empty;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool CredentialUnavailable { get; init; }
 
     public override string ToString() => "Bark notification settings";
 }
@@ -46,7 +50,11 @@ public sealed record NtfyNotificationSettings
     public bool IsEnabled { get; init; } = true;
     public string ServerAddress { get; init; } = "https://ntfy.sh";
     public string Topic { get; init; } = string.Empty;
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWriting)]
     public string AccessToken { get; init; } = string.Empty;
+    public string ProtectedAccessToken { get; init; } = string.Empty;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool CredentialUnavailable { get; init; }
 
     public override string ToString() => "ntfy notification settings";
 }

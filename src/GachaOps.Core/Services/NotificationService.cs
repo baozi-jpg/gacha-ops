@@ -62,6 +62,8 @@ public sealed class NotificationService(HttpClient? client = null, MailKit.Net.S
     private Task<NotificationDeliveryResult> SendBarkAsync(BarkNotificationSettings bark,
         string title, string body, CancellationToken cancellationToken)
     {
+        if (bark.CredentialUnavailable)
+            return Task.FromResult(new NotificationDeliveryResult(false, "设备密钥无法解密，请重新填写", Channel: NotificationChannel.Bark));
         if (!TryGetServer(bark.ServerAddress, out var server) || string.IsNullOrWhiteSpace(bark.DeviceKey)
             || bark.DeviceKey.Contains('/') || bark.DeviceKey.Contains('\\'))
             return Task.FromResult(new NotificationDeliveryResult(false, "Bark 地址无效或设备密钥为空", Channel: NotificationChannel.Bark));
@@ -80,6 +82,8 @@ public sealed class NotificationService(HttpClient? client = null, MailKit.Net.S
     private Task<NotificationDeliveryResult> SendNtfyAsync(NtfyNotificationSettings ntfy,
         string title, string body, CancellationToken cancellationToken)
     {
+        if (ntfy.CredentialUnavailable)
+            return Task.FromResult(new NotificationDeliveryResult(false, "访问令牌无法解密，请重新填写", Channel: NotificationChannel.Ntfy));
         if (!TryGetServer(ntfy.ServerAddress, out var server))
             return Task.FromResult(new NotificationDeliveryResult(false, "ntfy 服务地址无效，请填写 HTTP(S) 地址", Channel: NotificationChannel.Ntfy));
         if (string.IsNullOrWhiteSpace(ntfy.Topic) || ntfy.Topic.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '_' and not '-'))

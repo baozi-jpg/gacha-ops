@@ -40,6 +40,16 @@ public sealed class SettingsStore
             }
 
             settings.Normalize();
+            if (settings.Bark is { } bark)
+            {
+                var value = NotificationCredentialProtection.Load(bark.ProtectedDeviceKey, bark.DeviceKey);
+                settings.Bark = bark with { DeviceKey = value ?? string.Empty, CredentialUnavailable = value is null };
+            }
+            if (settings.Ntfy is { } ntfy)
+            {
+                var value = NotificationCredentialProtection.Load(ntfy.ProtectedAccessToken, ntfy.AccessToken);
+                settings.Ntfy = ntfy with { AccessToken = value ?? string.Empty, CredentialUnavailable = value is null };
+            }
             if (settings.QqEmail is { } email)
                 settings.QqEmail = EmailCredentialProtection.Load(email);
             if (settings.Qq is { } qq)
@@ -63,6 +73,18 @@ public sealed class SettingsStore
     public async Task SaveAsync(AppSettings settings, CancellationToken cancellationToken = default)
     {
         settings.Normalize();
+        if (settings.Bark is { } bark && (!bark.CredentialUnavailable || bark.DeviceKey.Length > 0))
+            settings.Bark = bark with
+            {
+                ProtectedDeviceKey = NotificationCredentialProtection.Protect(bark.DeviceKey, "Bark 设备密钥"),
+                CredentialUnavailable = false
+            };
+        if (settings.Ntfy is { } ntfy && (!ntfy.CredentialUnavailable || ntfy.AccessToken.Length > 0))
+            settings.Ntfy = ntfy with
+            {
+                ProtectedAccessToken = NotificationCredentialProtection.Protect(ntfy.AccessToken, "ntfy 访问令牌"),
+                CredentialUnavailable = false
+            };
         if (settings.QqEmail is { } email)
             settings.QqEmail = EmailCredentialProtection.PrepareForSave(email);
         if (settings.Qq is { } qq)

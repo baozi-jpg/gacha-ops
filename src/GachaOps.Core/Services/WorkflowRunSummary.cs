@@ -84,6 +84,21 @@ public sealed record WorkflowRunSummary(Guid WorkflowRunId, string Title, string
         return new(workflowRunId, title, body, details.ToString());
     }
 
+    public static string FormatFeedbackSummary(string currentVersion, IReadOnlyList<RunRecord> records)
+    {
+        var text = new StringBuilder($"当前 GachaOps 版本：{currentVersion}");
+        foreach (var record in records)
+        {
+            var tool = ToolCatalog.All.FirstOrDefault(tool => tool.Id == record.ToolId)?.Name ?? "未知工具";
+            text.AppendLine().Append($"{record.StartedAt:yyyy-MM-dd HH:mm:ss zzz} · {tool} · {State(record.State)}");
+            if (record.State is RunState.Failed or RunState.CompletedWithErrors or RunState.TimedOut or RunState.Skipped)
+                text.Append(" · ").Append(BriefReason(record.Message, "原因未识别"));
+            if (record.ExitCode is { } code)
+                text.Append($" · 退出码 {code}（0x{unchecked((uint)code):X8}）");
+        }
+        return text.ToString();
+    }
+
     private static string State(RunState state) => state switch
     {
         RunState.Succeeded => "工具任务完成",
