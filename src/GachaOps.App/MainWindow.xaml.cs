@@ -727,6 +727,8 @@ public partial class MainWindow : Window
             _workflow.UpdatePresentation(settings);
         }
         ClearSettingsSaveFailureFooter();
+        BarkCredentialError.Visibility = settings.Bark?.CredentialUnavailable == true ? Visibility.Visible : Visibility.Collapsed;
+        NtfyCredentialError.Visibility = settings.Ntfy?.CredentialUnavailable == true ? Visibility.Visible : Visibility.Collapsed;
         QqEmailCredentialError.Visibility = settings.QqEmail?.CredentialUnavailable == true ? Visibility.Visible : Visibility.Collapsed;
         QqCredentialError.Visibility = settings.Qq?.CredentialUnavailable == true ? Visibility.Visible : Visibility.Collapsed;
         return settings;
@@ -819,13 +821,15 @@ public partial class MainWindow : Window
             Bark = _settings.Bark is { } bark ? bark with
             {
                 ServerAddress = BarkServerTextBox.Text,
-                DeviceKey = BarkDeviceKeyPasswordBox.Password
+                DeviceKey = BarkDeviceKeyPasswordBox.Password,
+                CredentialUnavailable = bark.CredentialUnavailable && string.IsNullOrWhiteSpace(BarkDeviceKeyPasswordBox.Password)
             } : null,
             Ntfy = _settings.Ntfy is { } ntfy ? ntfy with
             {
                 ServerAddress = NtfyServerTextBox.Text,
                 Topic = NtfyTopicTextBox.Text,
-                AccessToken = NtfyTokenPasswordBox.Password
+                AccessToken = NtfyTokenPasswordBox.Password,
+                CredentialUnavailable = ntfy.CredentialUnavailable && string.IsNullOrWhiteSpace(NtfyTokenPasswordBox.Password)
             } : null,
             QqEmail = _settings.QqEmail is { } email ? email with
             {
@@ -1657,6 +1661,7 @@ public partial class MainWindow : Window
                 var bark = _settings.Bark ?? new();
                 BarkChannelPanel.Visibility = _settings.Bark is null ? Visibility.Collapsed : Visibility.Visible;
                 BarkEnabledCheckBox.IsChecked = bark.IsEnabled;
+                BarkCredentialError.Visibility = bark.CredentialUnavailable ? Visibility.Visible : Visibility.Collapsed;
                 if (!loadFields) break;
                 BarkServerTextBox.Text = bark.ServerAddress;
                 BarkDeviceKeyPasswordBox.Password = bark.DeviceKey;
@@ -1665,6 +1670,7 @@ public partial class MainWindow : Window
                 var ntfy = _settings.Ntfy ?? new();
                 NtfyChannelPanel.Visibility = _settings.Ntfy is null ? Visibility.Collapsed : Visibility.Visible;
                 NtfyEnabledCheckBox.IsChecked = ntfy.IsEnabled;
+                NtfyCredentialError.Visibility = ntfy.CredentialUnavailable ? Visibility.Visible : Visibility.Collapsed;
                 if (!loadFields) break;
                 NtfyServerTextBox.Text = ntfy.ServerAddress;
                 NtfyTopicTextBox.Text = ntfy.Topic;
@@ -1770,7 +1776,9 @@ public partial class MainWindow : Window
             + record.Message + Environment.NewLine
             + (record.ExitDetails is { } exitDetails ? exitDetails + Environment.NewLine : string.Empty)
             + string.Join(Environment.NewLine, record.LogExcerpt)));
-        AppDialog.ShowModal(this, "本轮历史详情", details, AppDialogKind.Information);
+        var version = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "未知";
+        AppDialog.ShowModal(this, "本轮历史详情", details, AppDialogKind.Information,
+            feedbackSummary: WorkflowRunSummary.FormatFeedbackSummary(version, records));
     }
 
     private async Task<bool> RefreshHistoryAsync()

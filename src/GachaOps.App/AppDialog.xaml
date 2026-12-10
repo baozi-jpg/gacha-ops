@@ -42,6 +42,8 @@
             </ScrollViewer>
 
             <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Center">
+                <Button x:Name="CopyFeedbackButton" Content="复制反馈摘要" Visibility="Collapsed"
+                        Style="{StaticResource SecondaryButton}" Margin="0,22,10,0" />
                 <Button x:Name="CancelButton" Content="取消" Width="108" Visibility="Collapsed"
                         Style="{StaticResource SecondaryButton}"
                         Margin="0,22,10,0" IsCancel="True" />

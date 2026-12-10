@@ -31,9 +31,25 @@ public partial class AppDialog : Window
     }
 
     internal static bool? ShowModal(Window? owner, string title, string? message, AppDialogKind kind,
-        string? confirmAction = null, string cancelAction = "关闭")
+        string? confirmAction = null, string cancelAction = "关闭", string? feedbackSummary = null)
     {
         var dialog = new AppDialog(title, message, kind);
+        if (feedbackSummary is not null)
+        {
+            dialog.CopyFeedbackButton.Visibility = Visibility.Visible;
+            dialog.CopyFeedbackButton.Click += (_, _) =>
+            {
+                try
+                {
+                    Clipboard.SetText(feedbackSummary);
+                    dialog.CopyFeedbackButton.Content = "已复制摘要";
+                }
+                catch (System.Runtime.InteropServices.ExternalException)
+                {
+                    dialog.CopyFeedbackButton.Content = "剪贴板忙，点击重试";
+                }
+            };
+        }
         if (confirmAction is not null)
         {
             dialog.ConfirmButton.Content = confirmAction;

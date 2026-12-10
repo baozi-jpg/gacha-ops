@@ -149,6 +149,23 @@ internal static class NotificationSummaryTests
         return Task.CompletedTask;
     }
 
+    public static Task FeedbackAsync()
+    {
+        var failed = Record(Guid.NewGuid(), ToolId.Maa, RunState.Failed, @"找不到配置 C:\private\account") with
+        {
+            ToolName = "private-alias", LogExcerpt = ["private-log"], ExitCode = unchecked((int)0xC0000005)
+        };
+        var old = failed with { WorkflowRunId = null, ToolId = ToolId.MaaEnd, Message = "private-token", ExitCode = null };
+        var summary = WorkflowRunSummary.FormatFeedbackSummary("2.1.0", [failed, old]);
+        Assert.True(summary.Contains("当前 GachaOps 版本：2.1.0") && summary.Contains($"{Start:yyyy-MM-dd HH:mm:ss zzz}")
+            && summary.Contains("MAA · 失败 · 配置不存在 · 退出码 -1073741819（0xC0000005）")
+            && summary.Contains("MaaEnd · 失败 · 原因未识别"), "摘要保留每项时间、规范工具名、状态、短原因与退出码");
+        Assert.False(summary.Contains("private"), "原始诊断、非规范工具名和日志摘录不能外泄");
+        var single = WorkflowRunSummary.FormatFeedbackSummary("2.1.0", [old]);
+        Assert.False(single.Contains("退出码") || single.Contains("MAA"), "旧历史可独立复制单条，缺失字段省略");
+        return Task.CompletedTask;
+    }
+
     private static RunRecord Record(Guid id, ToolId tool, RunState state, string message) => new()
     {
         WorkflowRunId = id, ToolId = tool, ToolName = ToolCatalog.Get(tool).Name,
