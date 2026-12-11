@@ -21,7 +21,7 @@ public sealed class NotificationService(HttpClient? client = null, MailKit.Net.S
     public static readonly TimeSpan ReminderLeadTime = TimeSpan.FromMinutes(5);
     public const string EmailTestBody = "这是一封邮件通知测试。";
     public const string QqTestBody = "这是一条 QQ 通知测试。";
-    public static string ReminderBody(string time) => $"计划于 {time} 开始运行。";
+    public static string ReminderBody(string time, IEnumerable<string> toolNames) => $"计划于 {time} 运行 {string.Join("、", toolNames)}。";
     public static string StartedBody(IEnumerable<string> tools) => "本轮任务：" + string.Join("、", tools);
 
     public async Task<NotificationDeliveryResult> SendAsync(

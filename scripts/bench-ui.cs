@@ -217,7 +217,7 @@ internal static class UiBenchmarks
         var tabs = Control<TabControl>(window, "MainTabControl");
         var grid = Control<DataGrid>(window, "HistoryGrid");
         var refresh = Bind<Func<Task<bool>>>(window, "RefreshHistoryAsync");
-        tabs.SelectedIndex = 1;
+        tabs.SelectedIndex = 2;
         await DrainAndLayoutAsync(window, content);
 
         return await RunSamplesAsync("UI_HistoryRefresh_500Rows", 12, "row", count, async () =>

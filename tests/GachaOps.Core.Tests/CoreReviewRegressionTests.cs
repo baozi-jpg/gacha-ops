@@ -1479,7 +1479,7 @@ internal static class CoreReviewRegressionTests
         public Task<AppSettings?> SaveSettingsForRunAsync() => Task.FromResult<AppSettings?>(CurrentSettings);
         public AppSettings ReadCurrentRunPreferences() => CurrentSettings;
         public string? CheckDesktop(bool requireIdleForeground) => null;
-        public Task<bool> WaitForCountdownAsync() => CountdownHandler?.Invoke() ?? Task.FromResult(true);
+        public Task<bool> WaitForCountdownAsync(IReadOnlyList<string> toolNames) => CountdownHandler?.Invoke() ?? Task.FromResult(true);
         public void InteractionChanged() { }
         public void RoundStarting() { }
         public void SummaryChanged() { }

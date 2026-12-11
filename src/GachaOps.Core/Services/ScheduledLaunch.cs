@@ -4,7 +4,12 @@ using GachaOps.Core.Models;
 
 namespace GachaOps.Core.Services;
 
-public sealed record DailySchedule(string Time, bool IsEnabled = true);
+public sealed record DailySchedule(string Time, bool IsEnabled = true, ToolId[]? ToolIds = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string ToolNames => ToolIds is { Length: > 0 }
+        ? string.Join("、", ToolIds.Select(id => ToolCatalog.Get(id).Name)) : "未选择工具";
+}
 
 public sealed record ScheduledRequest(string Time, bool Reminder, DateTimeOffset ReceivedAt);
 
@@ -16,6 +21,15 @@ public static class ScheduledLaunch
 
     public static bool TryTime(string? text, out TimeOnly time) => TimeOnly.TryParseExact(
         text, ["H:m", "H:mm", "HH:m", "HH:mm"], CultureInfo.InvariantCulture, DateTimeStyles.None, out time);
+
+    public static IReadOnlyList<WorkflowTaskSetting> GetWorkflowTasks(AppSettings settings, string time)
+    {
+        var schedule = settings.DailySchedules.FirstOrDefault(item => item.Time == time);
+        if (schedule?.ToolIds is not { Length: > 0 } toolIds) return [];
+
+        return WorkflowTaskPlan.CreateSnapshot(settings.WorkflowTasks ?? [])
+            .Where(task => toolIds.Contains(task.ToolId)).Select(task => task with { IsEnabled = true }).ToArray();
+    }
 
     public static string? FindConflictingTime(IEnumerable<DailySchedule> schedules, string time)
     {

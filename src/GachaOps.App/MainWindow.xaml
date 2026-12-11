@@ -121,7 +121,7 @@
         <Border Grid.Row="0" Background="{StaticResource ChromeBrush}"
                 BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,0,0,1" />
 
-        <!-- 主导航与三页内容（分段导航条位于顶栏 58px 高度内） -->
+        <!-- 主导航与四页内容（分段导航条位于顶栏 58px 高度内） -->
         <TabControl x:Name="MainTabControl" Grid.Row="0" Grid.RowSpan="2"
                     SelectionChanged="MainTabControl_SelectionChanged">
             <TabItem Header="总览">
@@ -634,6 +634,267 @@
                 </ScrollViewer>
             </TabItem>
 
+            <TabItem Header="定时" x:Name="SchedulePage">
+                <TabItem.Resources>
+                    <Style x:Key="ScheduleAction" TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
+                        <Setter Property="Background" Value="Transparent" />
+                        <Setter Property="BorderBrush" Value="Transparent" />
+                        <Setter Property="Foreground" Value="{StaticResource PrimaryBrush}" />
+                        <Setter Property="MinWidth" Value="34" />
+                        <Setter Property="Height" Value="32" />
+                        <Setter Property="Padding" Value="8,0" />
+                    </Style>
+                    <Style x:Key="ScheduleMessage" TargetType="TextBlock">
+                        <Setter Property="Foreground" Value="{StaticResource DangerBrush}" />
+                        <Setter Property="FontSize" Value="13" />
+                        <Setter Property="TextWrapping" Value="Wrap" />
+                        <Setter Property="AutomationProperties.LiveSetting" Value="Polite" />
+                        <Style.Triggers>
+                            <Trigger Property="Text" Value="">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                            </Trigger>
+                        </Style.Triggers>
+                    </Style>
+                    <Style x:Key="ScheduleTimeInput" TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
+                        <Setter Property="Width" Value="54" />
+                        <Setter Property="Height" Value="40" />
+                        <Setter Property="Padding" Value="0" />
+                        <Setter Property="FontSize" Value="22" />
+                        <Setter Property="FontWeight" Value="SemiBold" />
+                        <Setter Property="TextAlignment" Value="Center" />
+                        <Setter Property="MaxLength" Value="2" />
+                        <Setter Property="InputMethod.IsInputMethodEnabled" Value="False" />
+                        <EventSetter Event="TextChanged" Handler="ScheduleTime_Changed" />
+                        <EventSetter Event="PreviewKeyDown" Handler="ScheduleTime_KeyDown" />
+                        <EventSetter Event="LostKeyboardFocus" Handler="ScheduleTime_LostFocus" />
+                    </Style>
+                    <Style x:Key="ScheduleStep" TargetType="Button" BasedOn="{StaticResource ScheduleAction}">
+                        <Setter Property="Foreground" Value="{StaticResource BodySecondaryTextBrush}" />
+                        <Setter Property="FontSize" Value="13" />
+                        <Setter Property="FontWeight" Value="Normal" />
+                        <Setter Property="Height" Value="28" />
+                        <Setter Property="Padding" Value="3,0" />
+                        <Setter Property="ContentTemplate">
+                            <Setter.Value>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="{Binding}" />
+                                        <Path x:Name="Chevron" Data="M 0,4 L 4,0 L 8,4" Stroke="{StaticResource BodySecondaryTextBrush}"
+                                              StrokeThickness="1.2" VerticalAlignment="Center" Margin="6,0,0,0" />
+                                    </StackPanel>
+                                    <DataTemplate.Triggers>
+                                        <DataTrigger Binding="{Binding Tag, RelativeSource={RelativeSource AncestorType=Button}}" Value="Down">
+                                            <Setter TargetName="Chevron" Property="Data" Value="M 0,0 L 4,4 L 8,0" />
+                                        </DataTrigger>
+                                    </DataTemplate.Triggers>
+                                </DataTemplate>
+                            </Setter.Value>
+                        </Setter>
+                        <EventSetter Event="Click" Handler="ScheduleStep_Click" />
+                    </Style>
+                    <DataTemplate x:Key="ScheduleIcon">
+                        <Border x:Name="Tile" Width="34" Height="34" CornerRadius="8" Background="{StaticResource SubtleSurfaceBrush}"
+                                ToolTip="{Binding ToolName}" ToolTipService.ShowOnDisabled="True" AutomationProperties.Name="{Binding ToolName}">
+                            <Grid>
+                                <Image x:Name="AppIcon" Source="{Binding Icon}" Width="24" Height="24" Stretch="Uniform" />
+                                <TextBlock x:Name="Glyph" Text="{Binding FallbackGlyph}" Foreground="{Binding FallbackForeground}"
+                                           FontSize="15" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                           Visibility="Collapsed" />
+                            </Grid>
+                        </Border>
+                        <DataTemplate.Triggers>
+                            <DataTrigger Binding="{Binding Icon}" Value="{x:Null}">
+                                <Setter TargetName="AppIcon" Property="Visibility" Value="Collapsed" />
+                                <Setter TargetName="Glyph" Property="Visibility" Value="Visible" />
+                                <Setter TargetName="Tile" Property="Background" Value="{Binding FallbackBackground}" />
+                            </DataTrigger>
+                            <Trigger SourceName="Tile" Property="IsEnabled" Value="False">
+                                <Setter TargetName="AppIcon" Property="Opacity" Value="0.45" />
+                                <Setter TargetName="Tile" Property="Background" Value="{StaticResource SubtleSurfaceBrush}" />
+                                <Setter TargetName="Glyph" Property="Foreground" Value="{StaticResource MutedTextBrush}" />
+                            </Trigger>
+                        </DataTemplate.Triggers>
+                    </DataTemplate>
+                    <Style x:Key="ScheduleToolChoice" TargetType="CheckBox">
+                        <Setter Property="Cursor" Value="Hand" />
+                        <Setter Property="Margin" Value="0,0,12,0" />
+                        <Setter Property="FocusVisualStyle" Value="{StaticResource {x:Static SystemParameters.FocusVisualStyleKey}}" />
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="CheckBox">
+                                    <Grid>
+                                        <Border x:Name="Outline" CornerRadius="9" BorderThickness="2" Padding="3"
+                                                Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrush}">
+                                            <ContentPresenter x:Name="Icon" ContentTemplate="{StaticResource ScheduleIcon}" IsHitTestVisible="False" />
+                                        </Border>
+                                        <Border x:Name="Tick" Visibility="Collapsed" Background="{StaticResource PrimaryBrush}" CornerRadius="8"
+                                                Width="16" Height="16" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-3,-3">
+                                            <Path Data="M 0,4 L 3,7 L 9,0" Stroke="White" StrokeThickness="1.6"
+                                                  HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                    </Grid>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="Outline" Property="BorderBrush" Value="{StaticResource PrimaryBrush}" />
+                                        </Trigger>
+                                        <Trigger Property="IsChecked" Value="False">
+                                            <Setter TargetName="Icon" Property="IsEnabled" Value="False" />
+                                        </Trigger>
+                                        <Trigger Property="IsChecked" Value="True">
+                                            <Setter TargetName="Outline" Property="BorderBrush" Value="{StaticResource PrimaryBrush}" />
+                                            <Setter TargetName="Tick" Property="Visibility" Value="Visible" />
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                    <DataTemplate x:Key="ScheduleRow">
+                        <Border x:Name="Row" BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,0,0,1" Padding="20,0,8,0" Height="67">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="24*" />
+                                    <ColumnDefinition Width="61*" />
+                                    <ColumnDefinition Width="15*" />
+                                    <ColumnDefinition Width="100" />
+                                </Grid.ColumnDefinitions>
+                                <Border x:Name="ConflictBar" Width="3" Height="24" CornerRadius="1.5" HorizontalAlignment="Left"
+                                        Margin="-14,0,0,0" Background="{StaticResource DangerBrush}" Visibility="Collapsed" />
+                                <TextBlock x:Name="Time" Text="{Binding Time}" FontSize="24" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                <ItemsControl x:Name="Icons" Grid.Column="1" VerticalAlignment="Center" ItemTemplate="{StaticResource ScheduleIcon}">
+                                    <ItemsControl.ItemsPanel>
+                                        <ItemsPanelTemplate><StackPanel Orientation="Horizontal" /></ItemsPanelTemplate>
+                                    </ItemsControl.ItemsPanel>
+                                    <ItemsControl.ItemContainerStyle>
+                                        <Style TargetType="ContentPresenter"><Setter Property="Margin" Value="0,0,10,0" /></Style>
+                                    </ItemsControl.ItemContainerStyle>
+                                </ItemsControl>
+                                <TextBlock x:Name="Missing" Grid.Column="1" Text="未选择工具" Foreground="{StaticResource MutedTextBrush}"
+                                           VerticalAlignment="Center" Visibility="Collapsed" />
+                                <CheckBox Grid.Column="2" IsChecked="{Binding IsEnabled, Mode=OneWay}" Style="{StaticResource ToggleSwitchCheckBoxStyle}"
+                                          HorizontalAlignment="Left" VerticalAlignment="Center" Click="ScheduleRowToggle_Click"
+                                          AutomationProperties.Name="{Binding Time, StringFormat='启用 {0}'}" />
+                                <StackPanel Grid.Column="3" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                    <Button Content="编辑" Click="EditScheduleButton_Click" Style="{StaticResource ScheduleAction}"
+                                            AutomationProperties.Name="{Binding Time, StringFormat='编辑 {0}'}" />
+                                    <Button ToolTip="移除时刻" Click="RemoveScheduleButton_Click" Style="{StaticResource ScheduleAction}"
+                                            AutomationProperties.Name="{Binding Time, StringFormat='移除 {0}'}" Foreground="{StaticResource MutedTextBrush}">
+                                        <Path Data="M 1,4 H 15 M 5,4 V 2 H 11 V 4 M 3,4 L 4,16 H 12 L 13,4 M 6.5,7 V 13 M 9.5,7 V 13"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.4" />
+                                    </Button>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                        <DataTemplate.Triggers>
+                            <Trigger SourceName="Row" Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Row" Property="Background" Value="{StaticResource SecondarySurfaceBrush}" />
+                            </Trigger>
+                            <Trigger SourceName="Icons" Property="HasItems" Value="False">
+                                <Setter TargetName="Missing" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                            <Trigger SourceName="Icons" Property="IsEnabled" Value="False">
+                                <Setter TargetName="Time" Property="Foreground" Value="{StaticResource MutedTextBrush}" />
+                            </Trigger>
+                            <Trigger SourceName="Row" Property="Tag" Value="Conflict">
+                                <Setter TargetName="Time" Property="Foreground" Value="{StaticResource DangerBrush}" />
+                                <Setter TargetName="ConflictBar" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                        </DataTemplate.Triggers>
+                    </DataTemplate>
+                </TabItem.Resources>
+                <Border x:Name="ScheduleSurface" Style="{StaticResource CardBorderStyle}" TextElement.FontWeight="Normal">
+                    <Grid x:Name="ScheduleSettingsPanel">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <DockPanel Margin="20,14" MinHeight="36">
+                            <Button x:Name="AddScheduleButton" DockPanel.Dock="Right" Content="＋ 添加时刻" Click="AddScheduleButton_Click" />
+                            <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Grid Width="18" Height="18" Margin="0,0,9,0">
+                                    <Ellipse Stroke="{StaticResource PrimaryBrush}" StrokeThickness="1.6" />
+                                    <Path Data="M 9,4 V 9 L 12.5,11" Stroke="{StaticResource PrimaryBrush}" StrokeThickness="1.6" />
+                                </Grid>
+                                <TextBlock Text="每日定时" FontSize="16" FontWeight="SemiBold" />
+                                <CheckBox x:Name="ScheduledLaunchCheckBox" Style="{StaticResource ToggleSwitchCheckBoxStyle}" Margin="14,0"
+                                          VerticalAlignment="Center" AutomationProperties.Name="启用每日定时" Click="ScheduledLaunchToggle_Click" />
+                            </StackPanel>
+                            <TextBlock x:Name="ScheduleStatusText" VerticalAlignment="Center" Foreground="{StaticResource BodySecondaryTextBrush}"
+                                       Text="正在检查定时状态" TextWrapping="Wrap" FontSize="13" AutomationProperties.LiveSetting="Polite" />
+                        </DockPanel>
+                        <TextBlock x:Name="ScheduleActionStatus" Grid.Row="1" Style="{StaticResource ScheduleMessage}" Margin="20,0,20,10" />
+                        <Border x:Name="ScheduleHeadings" Grid.Row="2" Background="{StaticResource SecondarySurfaceBrush}" Padding="20,9"
+                                BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,1,0,1">
+                            <Grid TextElement.Foreground="{StaticResource BodySecondaryTextBrush}" TextElement.FontSize="13">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="24*" />
+                                    <ColumnDefinition Width="61*" />
+                                    <ColumnDefinition Width="15*" />
+                                    <ColumnDefinition Width="100" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="每日时刻" />
+                                <TextBlock Grid.Column="1" Text="运行工具" />
+                                <TextBlock Grid.Column="2" Text="启用" Margin="4,0,0,0" />
+                                <TextBlock Grid.Column="3" Text="操作" HorizontalAlignment="Center" />
+                            </Grid>
+                        </Border>
+                        <ScrollViewer x:Name="ScheduleScroll" Grid.Row="3" Style="{StaticResource OverlayScrollViewerStyle}"
+                                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <!-- OverlayScrollViewerStyle 为滚动条预留 12，行右侧内边距相应减小。 -->
+                            <StackPanel x:Name="ScheduleList">
+                                <Border x:Name="ScheduleEditor" SizeChanged="ScheduleEditor_SizeChanged" Background="{StaticResource SelectionBrush}" Padding="20,10,8,10" Visibility="Collapsed">
+                                    <StackPanel>
+                                        <TextBlock x:Name="ScheduleEditorTitle" FontSize="12.5" Foreground="{StaticResource PrimaryBrush}" />
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="24*" />
+                                                <ColumnDefinition Width="76*" />
+                                                <ColumnDefinition Width="100" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+                                                <StackPanel x:Name="ScheduleHourWheel" PreviewMouseWheel="ScheduleWheel_PreviewMouseWheel">
+                                                    <Button x:Name="ScheduleHourUp" Style="{StaticResource ScheduleStep}" AutomationProperties.Name="增加小时" />
+                                                    <Border x:Name="ScheduleHourErrorBorder" CornerRadius="7" BorderThickness="1">
+                                                        <TextBox x:Name="ScheduleHour" Style="{StaticResource ScheduleTimeInput}" AutomationProperties.Name="小时" />
+                                                    </Border>
+                                                    <Button x:Name="ScheduleHourDown" Tag="Down" Style="{StaticResource ScheduleStep}" AutomationProperties.Name="减少小时" />
+                                                </StackPanel>
+                                                <TextBlock Text=":" Margin="5,0" VerticalAlignment="Center" FontSize="20" FontWeight="SemiBold" />
+                                                <StackPanel x:Name="ScheduleMinuteWheel" PreviewMouseWheel="ScheduleWheel_PreviewMouseWheel">
+                                                    <Button x:Name="ScheduleMinuteUp" Style="{StaticResource ScheduleStep}" AutomationProperties.Name="增加分钟" />
+                                                    <Border x:Name="ScheduleMinuteErrorBorder" CornerRadius="7" BorderThickness="1">
+                                                        <TextBox x:Name="ScheduleMinute" Style="{StaticResource ScheduleTimeInput}" AutomationProperties.Name="分钟" />
+                                                    </Border>
+                                                    <Button x:Name="ScheduleMinuteDown" Tag="Down" Style="{StaticResource ScheduleStep}" AutomationProperties.Name="减少分钟" />
+                                                </StackPanel>
+                                            </StackPanel>
+                                            <WrapPanel Grid.Column="1" x:Name="ScheduleToolChoices" VerticalAlignment="Center" />
+                                            <StackPanel Grid.Column="1" Grid.ColumnSpan="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                                <Button x:Name="CancelScheduleButton" Content="取消" MinWidth="72" Margin="0,0,8,0"
+                                                        Style="{StaticResource SecondaryButton}" Click="CancelScheduleButton_Click" />
+                                                <Button x:Name="SaveScheduleButton" Content="保存" MinWidth="72" Click="SaveScheduleButton_Click" />
+                                            </StackPanel>
+                                        </Grid>
+                                        <TextBlock x:Name="ScheduleEditorStatus" Style="{StaticResource ScheduleMessage}" Margin="0,5,0,2" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+                        <StackPanel x:Name="ScheduleEmptyState" Grid.Row="3" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed">
+                            <Grid Width="58" Height="58">
+                                <Ellipse Fill="{StaticResource SelectionBrush}" />
+                                <Ellipse Margin="15" Stroke="{StaticResource PrimaryBrush}" StrokeThickness="2" />
+                                <Path Data="M 29,20 V 29 L 35,33" Stroke="{StaticResource PrimaryBrush}" StrokeThickness="2" />
+                            </Grid>
+                            <TextBlock Text="还没有添加时刻" Margin="0,14" Foreground="{StaticResource BodySecondaryTextBrush}" />
+                            <Button x:Name="AddFirstScheduleButton" Content="＋ 添加时刻" Click="AddScheduleButton_Click" />
+                        </StackPanel>
+                    </Grid>
+                </Border>
+            </TabItem>
+
             <!-- 历史页（沿用 v4 视觉语言与现有信息结构） -->
             <TabItem Header="历史">
                 <Grid PreviewMouseWheel="Page_PreviewMouseWheel">
@@ -879,51 +1140,6 @@
                                             Click="ValidateButton_Click" Style="{StaticResource SecondaryButton}" />
                                 </StackPanel>
                             </StackPanel>
-                        </Expander>
-
-                        <Expander Header="定时运行" Style="{StaticResource SettingsExpanderStyle}">
-                            <Grid x:Name="ScheduleSettingsPanel">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="112" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="40" />
-                                    <RowDefinition Height="Auto" />
-                                </Grid.RowDefinitions>
-                                <TextBlock Grid.Row="0" Text="启用定时" VerticalAlignment="Center" Foreground="{StaticResource MutedTextBrush}" />
-                                <CheckBox x:Name="ScheduledLaunchCheckBox" Grid.Row="0" Grid.Column="1" HorizontalAlignment="Left" VerticalAlignment="Center"
-                                          Style="{StaticResource ToggleSwitchCheckBoxStyle}" AutomationProperties.Name="启用定时运行" Click="ScheduledLaunchToggle_Click" />
-                                <TextBlock Grid.Row="1" Text="每日时刻" Margin="0,16,0,0" Foreground="{StaticResource MutedTextBrush}" />
-                                <StackPanel Grid.Row="1" Grid.Column="1" Margin="0,8,0,0">
-                                    <DockPanel Margin="0,0,0,10">
-                                        <Button DockPanel.Dock="Right" Content="添加时刻" Margin="12,0,0,0" Style="{StaticResource SecondaryButton}" Click="AddScheduleButton_Click" />
-                                        <StackPanel Orientation="Horizontal">
-                                            <Border x:Name="ScheduleHourErrorBorder" BorderThickness="1" CornerRadius="6">
-                                                <ComboBox x:Name="ScheduleHourComboBox" Width="80" IsEditable="True" IsTextSearchEnabled="False"
-                                                          AutomationProperties.Name="小时" />
-                                            </Border>
-                                            <TextBlock Text=":" VerticalAlignment="Center" Margin="8,0" />
-                                            <Border x:Name="ScheduleMinuteErrorBorder" BorderThickness="1" CornerRadius="6">
-                                                <ComboBox x:Name="ScheduleMinuteComboBox" Width="80" IsEditable="True" IsTextSearchEnabled="False"
-                                                          AutomationProperties.Name="分钟" />
-                                            </Border>
-                                        </StackPanel>
-                                    </DockPanel>
-                                    <ItemsControl x:Name="ScheduleList">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate>
-                                                <DockPanel Margin="0,0,0,8">
-                                                    <Button DockPanel.Dock="Right" Content="移除" Style="{StaticResource SecondaryButton}" Click="RemoveScheduleButton_Click" />
-                                                    <CheckBox Content="{Binding Time}" IsChecked="{Binding IsEnabled, Mode=OneWay}" VerticalAlignment="Center" Click="ScheduleRowToggle_Click" />
-                                                </DockPanel>
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
-                                    <TextBlock x:Name="ScheduleStatusText" Text="正在检查定时状态" TextWrapping="Wrap" Margin="0,8,0,0"
-                                               Foreground="{StaticResource BodySecondaryTextBrush}" />
-                                </StackPanel>
-                            </Grid>
                         </Expander>
 
                         <Expander Header="外部通知" Style="{StaticResource SettingsExpanderStyle}">
@@ -1282,6 +1498,7 @@
                         </StackPanel>
                     </Grid>
 
+                    <TextBlock x:Name="StartupCountdownToolsText" Margin="0,0,0,12" TextAlignment="Center" TextWrapping="Wrap" />
                     <Button x:Name="CancelStartupRunButton" Content="取消" Width="112"
                             HorizontalAlignment="Center" Style="{StaticResource SecondaryButton}"
                             Click="CancelStartupRunButton_Click" />

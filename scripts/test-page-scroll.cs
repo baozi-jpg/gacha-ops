@@ -133,6 +133,27 @@ internal static class PageScrollTests
         Console.WriteLine("PASS: overview wheel over both channels, short and long progress, and technical log");
 
         tabs.SelectedIndex = 1;
+        Layout();
+        Check(Equals(((TabItem)tabs.SelectedItem).Header, "定时"), "Schedule tab must follow the overview.");
+        var empty = (StackPanel)window.FindName("ScheduleEmptyState");
+        Check(empty.IsVisible && !((Border)window.FindName("ScheduleHeadings")).IsVisible, "Empty schedule must hide column headings.");
+        ((Button)window.FindName("AddFirstScheduleButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Layout();
+        var minute = (TextBox)window.FindName("ScheduleMinute");
+        minute.Text = "32";
+        Wheel(Find<ScrollContentPresenter>(minute)!, 120);
+        Check(minute.Text == "35", "Wheel up should snap to the next five-minute mark.");
+        minute.Text = "32";
+        Wheel(minute, -120);
+        Check(minute.Text == "30", "Wheel down should snap to the previous five-minute mark.");
+        Wheel(minute, -120);
+        Check(minute.Text == "25", "An aligned minute should advance by five.");
+        ((Button)window.FindName("CancelScheduleButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Layout();
+        Check(empty.IsVisible, "Cancelling the first schedule should restore the empty state.");
+        Console.WriteLine("PASS: empty schedule and minute wheel snapping");
+
+        tabs.SelectedIndex = 2;
         var history = (DataGrid)window.FindName("HistoryGrid");
         ((UIElement)window.FindName("HistoryEmptyState")).Visibility = Visibility.Collapsed;
         history.ItemsSource = Enumerable.Range(0, 35).Select(index => new
@@ -159,8 +180,8 @@ internal static class PageScrollTests
         Check(historyScroll.VerticalOffset > 0, "The history table must scroll once details reach the bottom.");
         Console.WriteLine("PASS: history wheel over short details and past a long detail's bottom");
 
-        tabs.SelectedIndex = 2;
-        var settingsScroll = (ScrollViewer)((TabItem)tabs.Items[2]).Content;
+        tabs.SelectedIndex = 3;
+        var settingsScroll = (ScrollViewer)((TabItem)tabs.SelectedItem).Content;
         ((Panel)settingsScroll.Content).Children.OfType<Expander>()
             .Single(section => Equals(section.Header, "外部通知")).IsExpanded = true;
         Layout();
@@ -201,6 +222,8 @@ internal static class PageScrollTests
                     BetterGiPath = betterGiExe,
                     MaaPath = maaExe,
                     MaaEndPath = string.Empty,
+                    ScheduledLaunchEnabled = true,
+                    DailySchedules = [new("07:00", ToolIds: [ToolId.BetterGi, ToolId.Maa, ToolId.MaaEnd])],
                     WorkflowTasks =
                     [
                         new() { ToolId = ToolId.BetterGi, Channel = 1 },
@@ -234,6 +257,23 @@ internal static class PageScrollTests
                 CheckIconCard(channel1, betterGi, round, hasIcon: true);
                 CheckIconCard(channel2, maa, round, hasIcon: true);
                 CheckIconCard(channel1, maaEnd, round, hasIcon: false);
+
+                ((TabControl)window.FindName("MainTabControl")).SelectedIndex = 1;
+                ((Button)window.FindName("AddScheduleButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                content.UpdateLayout();
+                var list = (StackPanel)window.FindName("ScheduleList");
+                var saved = list.Children.OfType<ContentPresenter>().Single();
+                var choices = (WrapPanel)window.FindName("ScheduleToolChoices");
+                foreach (var row in new[] { betterGi, maa, maaEnd })
+                {
+                    CheckScheduleIcon(saved, row, "saved schedule");
+                    CheckScheduleIcon(choices, row, "schedule editor");
+                }
+                betterGi.UpdateIconAsync(maaExe).GetAwaiter().GetResult();
+                content.UpdateLayout();
+                Check(ReferenceEquals(betterGi.Icon, maa.Icon), "The changed path should reuse the cached icon.");
+                CheckScheduleIcon(saved, betterGi, "changed schedule icon");
+                CheckScheduleIcon(choices, betterGi, "changed editor icon");
             }
         }
         finally
@@ -244,7 +284,18 @@ internal static class PageScrollTests
             Directory.Delete(root);
         }
 
-        Console.WriteLine("PASS: workflow task cards load real executable icons asynchronously");
+        Console.WriteLine("PASS: overview and schedule list/editor share executable icons, path changes and fallback glyphs");
+    }
+
+    private static void CheckScheduleIcon(DependencyObject root, WorkflowTaskRow row, string scenario)
+    {
+        var image = Find<Image>(root, icon => ReferenceEquals(icon.DataContext, row));
+        var glyph = Find<TextBlock>(root, text => text.Text == row.FallbackGlyph);
+        Check(image is not null && ReferenceEquals(image.Source, row.Icon)
+            && image.Visibility == (row.Icon is null ? Visibility.Collapsed : Visibility.Visible),
+            $"{scenario}: {row.ToolName} must display the overview icon.");
+        Check(glyph?.Visibility == (row.Icon is null ? Visibility.Visible : Visibility.Collapsed),
+            $"{scenario}: {row.ToolName} must show the glyph only when no icon is available.");
     }
 
     private static void CheckIconCard(ListBox channel, WorkflowTaskRow row, int round, bool hasIcon)

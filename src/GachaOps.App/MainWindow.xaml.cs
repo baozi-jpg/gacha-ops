@@ -133,7 +133,7 @@ public partial class MainWindow : Window
         try
         {
             ApplySettingsToControls();
-            InitializeScheduleControls();
+            ApplySavedScheduleToControls();
         }
         finally
         {
@@ -451,13 +451,15 @@ public partial class MainWindow : Window
     private async void RunAllButton_Click(object sender, RoutedEventArgs e) =>
         await _runner.RunManualAsync();
 
-    private async Task<bool> WaitForStartupRunDelayAsync()
+    private async Task<bool> WaitForStartupRunDelayAsync(IReadOnlyList<string> toolNames)
     {
         using var countdown = CancellationTokenSource.CreateLinkedTokenSource(_appCancellation.Token);
         _startupCountdownCancellation = countdown;
         var displayedSeconds = (int)StartupRunDelay.TotalSeconds;
         CancelStartupRunButton.IsEnabled = true;
         StartupCountdownSecondsText.Text = displayedSeconds.ToString();
+        StartupCountdownToolsText.Visibility = toolNames.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (toolNames.Count > 0) StartupCountdownToolsText.Text = $"即将运行 {string.Join("、", toolNames)}";
         StartupCountdownOverlay.Visibility = Visibility.Visible;
         SetFooter("自动运行即将开始，可打开窗口取消", RunStatePresentation.ToneWarningColor);
 
@@ -667,6 +669,7 @@ public partial class MainWindow : Window
             {
                 settings.ScheduledLaunchEnabled = scheduleEdit.Enabled ?? settings.ScheduledLaunchEnabled;
                 settings.DailySchedules = scheduleEdit.Rows ?? settings.DailySchedules;
+                settings.Normalize();
             }
             if (channelChange is { } change)
                 EditNotificationChannel(settings, change.Channel, change.Edit);
@@ -676,9 +679,10 @@ public partial class MainWindow : Window
             {
                 await _saveSettings(settings, _appCancellation.Token);
                 var scheduleChanged = !ScheduleSettingsEqual(settings, _settings);
+                var registrationChanged = !ScheduleRegistrationEqual(settings, _settings);
                 _settings = settings;
-                if (scheduleChange is not null) ApplySavedScheduleToControls();
-                if (scheduleChanged) await RefreshScheduledRegistrationAsync(settingsSaved: true);
+                if (scheduleChanged) ApplySavedScheduleToControls();
+                if (registrationChanged) await RefreshScheduledRegistrationAsync(settingsSaved: true);
                 _savedWorkflowRevision = targetWorkflowRevision;
             }
             else
@@ -721,6 +725,7 @@ public partial class MainWindow : Window
         {
             _workflow.Load(settings.WorkflowTasks!, settings);
             RefreshWorkflowChannelLists();
+            RefreshScheduleToolChoices();
         }
         else
         {
@@ -880,6 +885,7 @@ public partial class MainWindow : Window
         }
 
         _workflowRevision++;
+        if (!_scheduleToolChoicesEdited) RefreshScheduleToolChoices();
         _workflowSaveTimer.Stop();
         _workflowSaveTimer.Start();
     }
@@ -1037,6 +1043,14 @@ public partial class MainWindow : Window
         var useBetterGi = UseBetterGiCheckBox.IsChecked == true;
         var useMaa = UseMaaCheckBox.IsChecked == true;
         var useMaaEnd = UseMaaEndCheckBox.IsChecked == true;
+        if (_initialScheduledRequest is { } request)
+        {
+            var tasks = _settings.ScheduledLaunchEnabled && _settings.DailySchedules.Any(row => row.Time == request.Time && row.IsEnabled)
+                ? ScheduledLaunch.GetWorkflowTasks(_settings, request.Time) : [];
+            useBetterGi &= tasks.Any(task => task.ToolId == ToolId.BetterGi);
+            useMaa &= tasks.Any(task => task.ToolId == ToolId.Maa);
+            useMaaEnd &= tasks.Any(task => task.ToolId == ToolId.MaaEnd);
+        }
         var profiles = await Task.Run(() => (
             BetterGi: useBetterGi && betterGiPath.Length != 0
                 ? ToolDiscoveryService.DiscoverBetterGiProfiles(betterGiPath, mode) : null,
@@ -2175,8 +2189,11 @@ public partial class MainWindow : Window
         UpdateSettingsControlsEnabled();
     }
 
-    private void UpdateSettingsControlsEnabled() =>
+    private void UpdateSettingsControlsEnabled()
+    {
         SettingsControlsPanel.IsEnabled = !IsWorkflowEditingLocked;
+        ScheduleSurface.IsEnabled = !IsWorkflowEditingLocked;
+    }
 
     private void UpdateStopAfterCurrentButton(bool busy)
     {

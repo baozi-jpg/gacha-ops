@@ -92,9 +92,6 @@ public sealed class AppSettings
 
     public void Normalize()
     {
-        DailySchedules = (DailySchedules ?? []).Where(item => item is not null && ScheduledLaunch.TryTime(item.Time, out _))
-            .Select(item => item with { Time = TimeOnly.Parse(item.Time, System.Globalization.CultureInfo.InvariantCulture).ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture) })
-            .DistinctBy(item => item.Time).OrderBy(item => item.Time).ToList();
         BarkAddress = BarkAddress?.Trim() ?? string.Empty;
         if (Bark is null && BarkAddress.Length > 0)
             Bark = NotificationService.MigrateBarkAddress(BarkAddress);
@@ -125,9 +122,6 @@ public sealed class AppSettings
         if (WorkflowTasks is not null)
         {
             normalizedWorkflow.AddRange(WorkflowTaskPlan.CreateSnapshot(WorkflowTasks));
-            WorkflowTasks = normalizedWorkflow;
-            QueueOrder = null;
-            return;
         }
         else if (QueueOrder is not null)
         {
@@ -147,20 +141,31 @@ public sealed class AppSettings
             }
         }
 
-        foreach (var id in Enum.GetValues<ToolId>())
+        if (WorkflowTasks is null)
         {
-            if (seen.Add(id))
+            foreach (var id in Enum.GetValues<ToolId>())
             {
-                normalizedWorkflow.Add(new WorkflowTaskSetting
-                {
-                    ToolId = id,
-                    IsEnabled = true,
-                    Channel = 1
-                });
+                if (seen.Add(id))
+                    normalizedWorkflow.Add(new WorkflowTaskSetting { ToolId = id });
             }
         }
 
         WorkflowTasks = normalizedWorkflow;
         QueueOrder = null;
+        var availableToolIds = normalizedWorkflow.Select(task => task.ToolId).ToHashSet();
+        var overviewToolIds = normalizedWorkflow.Where(task => task.IsEnabled).Select(task => task.ToolId).Order().ToArray();
+        DailySchedules = (DailySchedules ?? []).Where(item => item is not null && ScheduledLaunch.TryTime(item.Time, out _))
+            .Select(item =>
+            {
+                ScheduledLaunch.TryTime(item.Time, out var time);
+                var toolIds = item.ToolIds is null ? overviewToolIds : item.ToolIds.Where(availableToolIds.Contains).Distinct().Order().ToArray();
+                return item with
+                {
+                    Time = time.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture),
+                    ToolIds = toolIds,
+                    IsEnabled = item.IsEnabled && toolIds.Length > 0
+                };
+            })
+            .DistinctBy(item => item.Time).OrderBy(item => item.Time).ToList();
     }
 }

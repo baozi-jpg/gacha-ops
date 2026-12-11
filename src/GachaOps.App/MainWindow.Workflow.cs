@@ -20,7 +20,7 @@ public partial class MainWindow : IWorkflowRunHost
     string? IWorkflowRunHost.CheckDesktop(bool requireIdleForeground) =>
         ScheduledDesktopGuard.Check(requireIdleForeground);
 
-    Task<bool> IWorkflowRunHost.WaitForCountdownAsync() => WaitForStartupRunDelayAsync();
+    Task<bool> IWorkflowRunHost.WaitForCountdownAsync(IReadOnlyList<string> toolNames) => WaitForStartupRunDelayAsync(toolNames);
 
     void IWorkflowRunHost.InteractionChanged() => UpdateWorkflowInteractionState();
 
