@@ -167,7 +167,7 @@ internal static class QqEmailNotificationTests
 
     public static async Task SamplesAsync()
     {
-        Check(NotificationService.ReminderBody("21:30") == "计划于 21:30 开始运行。", "提醒样稿");
+        Check(NotificationService.ReminderBody("21:30", ["MAA", "MaaEnd"]) == "计划于 21:30 运行 MAA、MaaEnd。", "提醒包含时刻和所选工具");
         Check(NotificationService.StartedBody(["BetterGI", "MAA", "MaaEnd"]) == "本轮任务：BetterGI、MAA、MaaEnd", "开始样稿");
         var start = new DateTimeOffset(2026, 9, 29, 21, 30, 0, TimeSpan.FromHours(8));
         var id = Guid.NewGuid();

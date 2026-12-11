@@ -37,6 +37,10 @@ await WorkflowRunTests.CheckManualRerunFromWarningAsync();
 await WorkflowRunTests.CheckReopenRerunDetailsAsync();
 
 await WorkflowRunTests.CheckInitialScheduledAdmissionAsync();
+await WorkflowRunTests.CheckScheduleToolSelectionAsync();
+await WorkflowRunTests.CheckScheduleChangesAfterReminderAsync();
+await WorkflowRunTests.CheckUnselectedRunningToolAsync();
+await WorkflowRunTests.CheckScheduledRerunSnapshotAsync();
 await WorkflowRunTests.CheckTwoChannelStopAsync();
 await WorkflowRunTests.CheckShutdownAsync();
 await WorkflowRunTests.CheckDisabledStartupAsync();
@@ -44,7 +48,8 @@ await WorkflowRunTests.CheckRunSnapshotAsync();
 
 sealed class WorkflowRunTests : IWorkflowRunHost, IDisposable
 {
-    private const string ScheduledTime = "08:17";
+    private const string ScheduledTime = "08:00";
+    private const string EveningTime = "20:00";
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
     private readonly CancellationTokenSource _monitoring = new();
     private readonly TestClock _clock = new();
@@ -79,18 +84,19 @@ sealed class WorkflowRunTests : IWorkflowRunHost, IDisposable
     private List<string> Warnings { get; } = [];
     private string Footer { get; set; } = "";
     private string ScheduledStatus { get; set; } = "";
-    private int Countdowns { get; set; }
+    private int Countdowns => CountdownTools.Count;
+    private List<IReadOnlyList<string>> CountdownTools { get; } = [];
     private int Restores { get; set; }
     private int Closes { get; set; }
     private int Minimizes { get; set; }
     private int Saves { get; set; }
 
-    private void CreateRunner(IReadOnlyList<IAutomationAdapter> adapters) =>
-        Runner = new WorkflowRunner(this, adapters, new ToolUpdateCoordinator([], new ToolUpdateStateStore(Root)),
+    private void CreateRunner(IReadOnlyList<IAutomationAdapter> adapters, IReadOnlyList<IToolUpdateProvider>? providers = null) =>
+        Runner = new WorkflowRunner(this, adapters, new ToolUpdateCoordinator(providers ?? [], new ToolUpdateStateStore(Root)),
             RunHistory, History, new CrashLogStore(Root), new NotificationService(_client), Root, _monitoring.Token, _clock);
 
-    private Task HandleScheduleAsync(string? foregroundBlock = null) =>
-        Runner.HandleScheduledRequestAsync(new ScheduledRequest(ScheduledTime, false, _clock.GetUtcNow()),
+    private Task HandleScheduleAsync(string? foregroundBlock = null, string time = ScheduledTime) =>
+        Runner.HandleScheduledRequestAsync(new ScheduledRequest(time, false, _clock.GetUtcNow()),
             foregroundBlock, initialized: true, registered: true);
 
     public Task<AppSettings?> SaveSettingsForRunAsync()
@@ -106,9 +112,9 @@ sealed class WorkflowRunTests : IWorkflowRunHost, IDisposable
         return DesktopBlock ?? (requireIdleForeground ? ForegroundBlock : null);
     }
 
-    public async Task<bool> WaitForCountdownAsync()
+    public async Task<bool> WaitForCountdownAsync(IReadOnlyList<string> toolNames)
     {
-        Countdowns++;
+        CountdownTools.Add(toolNames.ToArray());
         await Task.Yield();
         return Countdown?.Invoke(this) ?? true;
     }
@@ -167,7 +173,7 @@ sealed class WorkflowRunTests : IWorkflowRunHost, IDisposable
         var adapters = tasks.Select(task => new FakeAdapter(task.ToolId, () => fixture.DesktopBlock = afterPreparation)).ToArray();
         fixture.CurrentSettings = new AppSettings {
             WorkflowTasks = tasks.ToList(), RunWorkflowOnStartup = automatic,
-            ScheduledLaunchEnabled = scheduled, DailySchedules = [new(ScheduledTime)],
+            ScheduledLaunchEnabled = scheduled, DailySchedules = [new(ScheduledTime, ToolIds: tasks.Select(task => task.ToolId).ToArray())],
             NotificationsEnabled = true, NotifyRunStarted = true, NotifyRunResult = true,
             BarkAddress = "https://example.invalid/test", ExitAfterWorkflowCompletes = true };
         fixture.CreateRunner(adapters);
@@ -417,7 +423,11 @@ sealed class WorkflowRunTests : IWorkflowRunHost, IDisposable
         {
             Outcome = attempt => attempt < 3 ? RunState.Failed : RunState.Succeeded
         };
-        fixture.CurrentSettings = new AppSettings { WorkflowTasks = [task], BetterGiProfile = "original-profile" };
+        fixture.CurrentSettings = new AppSettings
+        {
+            WorkflowTasks = [task], BetterGiProfile = "original-profile",
+            DailySchedules = [new(ScheduledTime, false, [task.ToolId])]
+        };
         fixture.CreateRunner([adapter]);
 
         fixture.Answer = (title, offerRerun) =>
@@ -480,7 +490,7 @@ sealed class WorkflowRunTests : IWorkflowRunHost, IDisposable
         var adapter = new FakeAdapter(ToolId.BetterGi, () => { });
         fixture.CurrentSettings = new AppSettings
         {
-            ScheduledLaunchEnabled = true, DailySchedules = [new(ScheduledTime)],
+            ScheduledLaunchEnabled = true, DailySchedules = [new(ScheduledTime, ToolIds: [adapter.Id])],
             WorkflowTasks = [new() { ToolId = adapter.Id }]
         };
         fixture.CreateRunner([adapter]);
@@ -492,6 +502,187 @@ sealed class WorkflowRunTests : IWorkflowRunHost, IDisposable
         Require(record.State == RunState.Skipped && record.Message.Contains("其他应用处于前台") && fixture.Warnings.Count == 1,
             name + ": persist and report the initial skip once.");
         Console.WriteLine("PASS: " + name);
+    }
+
+    private static AppSettings TwoScheduleSettings() => new()
+    {
+        ScheduledLaunchEnabled = true,
+        RunWorkflowOnStartup = true,
+        MaaProfile = "scheduled-profile",
+        DailySchedules =
+        [
+            new(ScheduledTime, ToolIds: [ToolId.Maa]),
+            new(EveningTime, ToolIds: [ToolId.Maa, ToolId.MaaEnd])
+        ],
+        WorkflowTasks =
+        [
+            new() { ToolId = ToolId.BetterGi },
+            new() { ToolId = ToolId.MaaEnd, IsEnabled = false, Channel = 2 },
+            new() { ToolId = ToolId.Maa, IsEnabled = false, Channel = 2 }
+        ]
+    };
+
+    public static async Task CheckScheduleToolSelectionAsync()
+    {
+        using var fixture = new WorkflowRunTests { CurrentSettings = TwoScheduleSettings() };
+        var validations = new List<ToolId>();
+        var startOrder = new List<ToolId>();
+        string? maaProfile = null;
+        var betterGi = new FakeAdapter(ToolId.BetterGi, () => validations.Add(ToolId.BetterGi));
+        var maa = new FakeAdapter(ToolId.Maa, () => validations.Add(ToolId.Maa))
+        {
+            OnStart = settings =>
+            {
+                startOrder.Add(ToolId.Maa);
+                maaProfile = settings.MaaProfile;
+            }
+        };
+        var maaEnd = new FakeAdapter(ToolId.MaaEnd, () => validations.Add(ToolId.MaaEnd))
+        {
+            OnStart = _ => startOrder.Add(ToolId.MaaEnd)
+        };
+        fixture.CreateRunner([betterGi, maa, maaEnd]);
+        await fixture.Runner.RunManualAsync();
+        await fixture.Runner.RunStartupIfEnabledAsync();
+        Require(betterGi.Starts == 2 && maa.Starts == 0 && maaEnd.Starts == 0,
+            "Manual and ordinary startup use only the overview selection.");
+
+        validations.Clear();
+        await fixture.HandleScheduleAsync();
+        Require(startOrder.SequenceEqual([ToolId.Maa]) && maaProfile == "scheduled-profile"
+            && validations.All(id => id == ToolId.Maa) && validations.Contains(ToolId.Maa)
+            && fixture.CountdownTools[^1].SequenceEqual(["MAA"]),
+            "08:00 starts, validates and counts down only MAA, using its configured profile.");
+        var morningId = fixture.Runner.LastSummary!.WorkflowRunId;
+        var morning = (await fixture.History.ReadAllAsync()).Single(record => record.WorkflowRunId == morningId);
+        Require(morning.ToolId == ToolId.Maa && morning.Channel == 2 && morning.State == RunState.Succeeded,
+            "08:00 history retains MAA's overview channel.");
+
+        startOrder.Clear();
+        fixture._clock.Now = fixture._clock.Now.AddHours(12);
+        await fixture.HandleScheduleAsync(time: EveningTime);
+        Require(startOrder.SequenceEqual([ToolId.MaaEnd, ToolId.Maa]) && betterGi.Starts == 2
+            && fixture.CountdownTools[^1].SequenceEqual(["MaaEnd", "MAA"]),
+            "20:00 uses its own tools in the overview order within their channel.");
+        var eveningId = fixture.Runner.LastSummary!.WorkflowRunId;
+        var evening = (await fixture.History.ReadAllAsync()).Where(record => record.WorkflowRunId == eveningId).ToArray();
+        Require(evening.Length == 2 && evening.All(record => record.Channel == 2 && record.State == RunState.Succeeded)
+            && evening.Select(record => record.ToolId).ToHashSet().SetEquals([ToolId.Maa, ToolId.MaaEnd]),
+            "20:00 records only its own two tools on the configured channel.");
+        Require(fixture.CurrentSettings.WorkflowTasks!.Where(task => task.IsEnabled).Select(task => task.ToolId)
+            .SequenceEqual([ToolId.BetterGi]), "Scheduled runs leave the overview unchanged.");
+        Console.WriteLine("PASS: per-time tool selection inherits overview profiles, order and channels");
+    }
+
+    public static async Task CheckScheduleChangesAfterReminderAsync()
+    {
+        foreach (var change in new[] { "tool", "disable", "time", "foreground" })
+        {
+            using var fixture = new WorkflowRunTests { CurrentSettings = TwoScheduleSettings() };
+            var betterGi = new FakeAdapter(ToolId.BetterGi, () => { });
+            var maa = new FakeAdapter(ToolId.Maa, () => { });
+            var maaEnd = new FakeAdapter(ToolId.MaaEnd, () => { });
+            fixture.CreateRunner([betterGi, maa, maaEnd]);
+            var settings = fixture.CurrentSettings;
+            var now = fixture._clock.Now.Subtract(NotificationService.ReminderLeadTime);
+            var reminder = new ScheduledRequest(ScheduledTime, true, now);
+            Require(ScheduledLaunch.Validate(settings, reminder, now, fixture._clock.LocalTimeZone, out _) is null,
+                "08:00 is eligible for its reminder.");
+            var reminderTools = ScheduledLaunch.GetWorkflowTasks(settings, reminder.Time)
+                .Select(task => ToolCatalog.Get(task.ToolId).Name);
+            Require(NotificationService.ReminderBody(reminder.Time, reminderTools) == "计划于 08:00 运行 MAA。",
+                "At reminder time, only that schedule's tools are listed.");
+
+            var morning = settings.DailySchedules[0];
+            settings.DailySchedules[0] = change switch
+            {
+                "tool" => morning with { ToolIds = [ToolId.MaaEnd] },
+                "disable" => morning with { IsEnabled = false },
+                "time" => morning with { Time = "09:00" },
+                _ => morning
+            };
+            await fixture.HandleScheduleAsync(change == "foreground" ? "其他应用处于前台" : null);
+            var records = await fixture.History.ReadAllAsync();
+            var expectedCount = change == "time" ? 0 : 1;
+            Require(records.Count == expectedCount && betterGi.Starts == 0 && maa.Starts == 0,
+                change + ": the old request never falls back to the overview or another time.");
+            if (change == "tool")
+            {
+                Require(maaEnd.Starts == 1 && records.Single().ToolId == ToolId.MaaEnd
+                    && records.Single().State == RunState.Succeeded
+                    && fixture.CountdownTools.Single().SequenceEqual(["MaaEnd"]),
+                    "The trigger uses the tools saved after the reminder.");
+            }
+            else
+            {
+                Require(maaEnd.Starts == 0 && fixture.Countdowns == 0
+                    && records.All(record => record is { ToolId: ToolId.Maa, State: RunState.Skipped, Channel: 2 }),
+                    change + ": skip history lists only the requested time's tools.");
+            }
+        }
+        Console.WriteLine("PASS: schedule changes between reminder and trigger, and schedule-scoped skip history");
+    }
+
+    public static async Task CheckUnselectedRunningToolAsync()
+    {
+        using var fixture = new WorkflowRunTests { CurrentSettings = TwoScheduleSettings() };
+        var betterGiValidations = 0;
+        var betterGi = new FakeAdapter(ToolId.BetterGi, () => betterGiValidations++) { IsRunning = () => true };
+        var maa = new FakeAdapter(ToolId.Maa, () => { });
+        var maaEnd = new FakeAdapter(ToolId.MaaEnd, () => { });
+        fixture.CreateRunner([betterGi, maa, maaEnd]);
+        await fixture.HandleScheduleAsync();
+        var record = (await fixture.History.ReadAllAsync()).Single();
+        Require(betterGiValidations == 0 && maa.Starts == 0 && fixture.Countdowns == 0
+            && record is { ToolId: ToolId.Maa, State: RunState.Skipped }
+            && fixture.Warnings.Any(message => message.Contains("BetterGI")),
+            "An unselected running tool blocks the scheduled run, and is excluded from the run history.");
+
+        using var updateFixture = new WorkflowRunTests { CurrentSettings = TwoScheduleSettings() };
+        updateFixture.CurrentSettings.UpdateToolsBeforeLaunch = true;
+        var updateChecks = 0;
+        updateFixture.CreateRunner([new FakeAdapter(ToolId.BetterGi, () => betterGiValidations++), maa, maaEnd],
+            [new UpdateProbe(ToolId.BetterGi, () => updateChecks++), new UpdateProbe(ToolId.Maa, () => { })]);
+        await updateFixture.HandleScheduleAsync();
+        var updateFailure = (await updateFixture.History.ReadAllAsync()).Single();
+        Require(updateChecks == 0 && betterGiValidations == 0 && updateFailure.ToolId == ToolId.Maa
+            && updateFailure.State == RunState.Failed, "Scheduled preparation checks updates only for selected tools.");
+        Console.WriteLine("PASS: other running tools block scheduled admission, and unselected tools are not validated for updates");
+    }
+
+    public static async Task CheckScheduledRerunSnapshotAsync()
+    {
+        using var fixture = new WorkflowRunTests { CurrentSettings = TwoScheduleSettings() };
+        fixture.CurrentSettings.AutoRerunFailedTasks = true;
+        var usedProfiles = new List<string>();
+        var maa = new FakeAdapter(ToolId.Maa, () => { })
+        {
+            Outcome = attempt => attempt == 1 ? RunState.Failed : RunState.Succeeded,
+            OnStart = settings => usedProfiles.Add(settings.MaaProfile),
+            BeforeMonitor = (attempt, _) =>
+            {
+                if (attempt == 1)
+                {
+                    fixture.CurrentSettings.DailySchedules[0] = new(ScheduledTime, ToolIds: [ToolId.MaaEnd]);
+                    fixture.CurrentSettings.MaaProfile = "changed-profile";
+                    var tasks = fixture.CurrentSettings.WorkflowTasks!;
+                    tasks[2] = tasks[2] with { Channel = 1 };
+                }
+                return Task.CompletedTask;
+            }
+        };
+        var maaEnd = new FakeAdapter(ToolId.MaaEnd, () => { });
+        fixture.CreateRunner([new FakeAdapter(ToolId.BetterGi, () => { }), maa, maaEnd]);
+        await fixture.HandleScheduleAsync();
+        var records = await fixture.History.ReadAllAsync();
+        var original = records.Single(record => record.ParentWorkflowRunId is null);
+        var retry = records.Single(record => record.ParentWorkflowRunId is not null);
+        Require(original is { ToolId: ToolId.Maa, Channel: 2, State: RunState.Failed }
+            && retry is { ToolId: ToolId.Maa, Channel: 2, State: RunState.Succeeded }
+            && retry.ParentWorkflowRunId == original.WorkflowRunId && maaEnd.Starts == 0
+            && usedProfiles.SequenceEqual(["scheduled-profile", "scheduled-profile"]),
+            "A scheduled rerun uses the original round's tools, channel and profile.");
+        Console.WriteLine("PASS: scheduled rerun keeps the original run snapshot");
     }
 
     public static async Task CheckTwoChannelStopAsync()
@@ -618,13 +809,15 @@ sealed class WorkflowRunTests : IWorkflowRunHost, IDisposable
 sealed class TestClock : TimeProvider
 {
     public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
-    public override DateTimeOffset GetUtcNow() => new(2026, 1, 20, 8, 17, 2, TimeSpan.Zero);
+    public DateTimeOffset Now { get; set; } = new(2026, 1, 20, 8, 0, 2, TimeSpan.Zero);
+    public override DateTimeOffset GetUtcNow() => Now;
 }
 
 sealed class FakeAdapter(ToolId id, Action onValidate) : IAutomationAdapter
 {
     public Func<int, RunState> Outcome { get; init; } = _ => RunState.Succeeded;
     public Func<bool>? StillRunningAfterFirst { get; init; }
+    public Func<bool>? IsRunning { get; init; }
     public Action? OnCheckProcess { get; init; }
     public Action<AppSettings>? OnStart { get; init; }
     public Func<int, CancellationToken, Task>? BeforeMonitor { get; init; }
@@ -642,7 +835,7 @@ sealed class FakeAdapter(ToolId id, Action onValidate) : IAutomationAdapter
     public bool IsProcessRunning(AppSettings settings)
     {
         OnCheckProcess?.Invoke();
-        return Starts > 0 && StillRunningAfterFirst?.Invoke() == true;
+        return IsRunning?.Invoke() == true || (Starts > 0 && StillRunningAfterFirst?.Invoke() == true);
     }
 
     public ProcessStartInfo BuildStartInfo(AppSettings settings) =>
@@ -662,6 +855,32 @@ sealed class FakeAdapter(ToolId id, Action onValidate) : IAutomationAdapter
         if (BeforeMonitor is not null) await BeforeMonitor(Starts, token);
         return new RunResult(Outcome(Starts), "测试结果");
     }
+}
+
+sealed class UpdateProbe(ToolId id, Action onValidate) : IToolUpdateProvider
+{
+    public ToolId Id => id;
+    public string DisplayName => id.ToString();
+
+    public ValidationResult ValidateUpdate(AppSettings settings)
+    {
+        onValidate();
+        return ValidationResult.Failure("模拟更新预检失败");
+    }
+
+    public Task<ToolVersionFingerprint> CaptureInstallationFingerprintAsync(AppSettings settings, CancellationToken cancellationToken)
+        => throw new InvalidOperationException("No external update checks in this test.");
+
+    public Task<ToolUpdateCheckResult> CheckAsync(AppSettings settings, CancellationToken cancellationToken)
+        => throw new InvalidOperationException("No external update checks in this test.");
+
+    public Task<ToolUpdateExecutionResult> UpdateAsync(AppSettings settings, ToolUpdateCheckResult check,
+        ToolUpdateExecutionContext context, CancellationToken cancellationToken)
+        => throw new InvalidOperationException("No external updates in this test.");
+
+    public Task<ToolUpdateRecoveryResult> RecoverAsync(AppSettings settings, ToolUpdatePendingState pending,
+        CancellationToken cancellationToken)
+        => throw new InvalidOperationException("No external updates in this test.");
 }
 
 sealed class CaptureHandler(bool fails) : HttpMessageHandler

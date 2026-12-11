@@ -10,7 +10,7 @@ public static class ScheduledRunReport
     {
         var now = DateTimeOffset.Now;
         var id = Guid.NewGuid();
-        var planned = WorkflowTaskPlan.CreateEnabledSnapshot(settings.WorkflowTasks ?? []);
+        var planned = ScheduledLaunch.GetWorkflowTasks(settings, request.Time);
         var records = planned.Select(task => new RunRecord
         {
             ToolId = task.ToolId, ToolName = ToolCatalog.Get(task.ToolId).DisplayName, Channel = task.Channel,

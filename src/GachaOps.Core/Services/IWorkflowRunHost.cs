@@ -15,7 +15,7 @@ public interface IWorkflowRunHost
     Task<AppSettings?> SaveSettingsForRunAsync();
     AppSettings ReadCurrentRunPreferences();
     string? CheckDesktop(bool requireIdleForeground);
-    Task<bool> WaitForCountdownAsync();
+    Task<bool> WaitForCountdownAsync(IReadOnlyList<string> toolNames);
 
     void InteractionChanged();
     void RoundStarting();

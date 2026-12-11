@@ -17,11 +17,32 @@ internal static class ScheduledLaunchTests
         var store = new SettingsStore(root);
         var old = (await store.LoadAsync()).Settings;
         Check(!old.ScheduledLaunchEnabled && old.DailySchedules.Count == 0, "旧设置必须默认关闭");
-        old.ScheduledLaunchEnabled = true;
-        old.DailySchedules = [new("8:17"), new("08:17"), new("24:00"), new("10:31", false)];
-        await store.SaveAsync(old);
+        await File.WriteAllTextAsync(store.SettingsPath, """
+            {
+              "ScheduledLaunchEnabled": true,
+              "WorkflowTasks": [{"ToolId":"Maa", "IsEnabled":true, "Channel":2}, {"ToolId":"BetterGi", "IsEnabled":false, "Channel":1}],
+              "DailySchedules": [{"Time":"8:17"}, {"Time":"08:17"}, {"Time":"24:00"}, {"Time":"10:31", "IsEnabled":false}]
+            }
+            """);
         var loaded = (await store.LoadAsync()).Settings;
-        Check(loaded.DailySchedules.SequenceEqual(new[] { new DailySchedule("08:17"), new DailySchedule("10:31", false) }), "时刻归一化/停用往返失败");
+        Check(loaded.WorkflowTasks!.First() is { ToolId: ToolId.Maa, IsEnabled: true, Channel: 2 }, "旧设置的工具名称、勾选和通道可读");
+        Check(loaded.DailySchedules.Select(item => (item.Time, item.IsEnabled)).SequenceEqual(new[] { ("08:17", true), ("10:31", false) }),
+            "旧时刻归一化并保留显式停用，缺少启用标记时默认启用");
+        Check(loaded.DailySchedules.All(item => item.ToolIds!.SequenceEqual([ToolId.Maa])), "旧时刻分别继承已选工具");
+        loaded.WorkflowTasks = [new() { ToolId = ToolId.BetterGi }, new() { ToolId = ToolId.Maa, IsEnabled = false, Channel = 2 }];
+        await store.SaveAsync(loaded);
+        loaded = (await store.LoadAsync()).Settings;
+        Check(loaded.DailySchedules.All(item => item.ToolIds!.SequenceEqual([ToolId.Maa]))
+            && ScheduledLaunch.GetWorkflowTasks(loaded, "08:17").Single() is { ToolId: ToolId.Maa, IsEnabled: true, Channel: 2 },
+            "迁移后总览勾选变化不会改写时刻选择，通道沿用全局设置");
+        await File.WriteAllTextAsync(store.SettingsPath, """
+            {"ScheduledLaunchEnabled":true, "WorkflowTasks":[{"ToolId":"Maa", "IsEnabled":false}], "DailySchedules":[{"Time":"08:00"}]}
+            """);
+        loaded = (await store.LoadAsync()).Settings;
+        Check(loaded.DailySchedules.Single() is { Time: "08:00", IsEnabled: false, ToolIds.Length: 0 }, "旧总览空选时保留时刻并停用");
+        loaded.WorkflowTasks = [new() { ToolId = ToolId.Maa }];
+        await store.SaveAsync(loaded);
+        Check((await store.LoadAsync()).Settings.DailySchedules.Single() is { IsEnabled: false, ToolIds.Length: 0 }, "已迁移的空选时刻不再继承");
         await File.WriteAllTextAsync(store.SettingsPath, "{invalid");
         try
         {
@@ -458,10 +479,12 @@ internal static class ScheduledLaunchTests
         using var client = new HttpClient(handler);
         var notifications = new NotificationService(client);
         var settings = new AppSettings { NotificationsEnabled = true, NotifyRunResult = true,
-            BarkAddress = "https://example.invalid/key", WorkflowTasks = [new() { ToolId = ToolId.Maa, IsEnabled = true, Channel = 1 }] };
+            BarkAddress = "https://example.invalid/key", DailySchedules = [new("08:17", ToolIds: [ToolId.Maa])],
+            WorkflowTasks = [new() { ToolId = ToolId.BetterGi }, new() { ToolId = ToolId.Maa, IsEnabled = false, Channel = 2 }] };
         var request = new ScheduledRequest("08:17", false, DateTimeOffset.Now);
         var report = await ScheduledRunReport.SkipAsync(settings, request, "已有一轮运行或准备中", root, history, notifications);
-        Check(report.Persisted && (await history.ReadAllAsync()).Single().State == RunState.Skipped, "跳过记录准确");
+        Check(report.Persisted && (await history.ReadAllAsync()).Single() is { State: RunState.Skipped, ToolId: ToolId.Maa, Channel: 2 },
+            "跳过记录按时刻工具及全局通道保存");
         Check(handler.Calls == 1 && report.Summary.Title == "GachaOps · 定时已跳过"
             && report.Summary.Body == "08:17：已有任务进行中", "跳过推送只保留时刻和一次原因");
         Check(handler.LastBody == report.Summary.Body, "精简正文实际发送给渠道");

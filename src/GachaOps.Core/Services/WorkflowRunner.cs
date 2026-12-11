@@ -169,7 +169,15 @@ public sealed class WorkflowRunner(
         // Manual reruns keep the original tool configurations and read current run preferences.
         var settingsForRun = source is null ? settings.CreateRunSnapshot(null)
             : host.ReadCurrentRunPreferences().CreateRunSnapshot(source.Settings);
-        var snapshot = WorkflowTaskPlan.CreateSnapshot(selectedTasks ?? settingsForRun.WorkflowTasks ?? []);
+        if (scheduledRequest is not null && (!settingsForRun.ScheduledLaunchEnabled
+            || !settingsForRun.DailySchedules.Any(item => item.IsEnabled && item.Time == scheduledRequest.Time)))
+        {
+            await ReportScheduledSkipAsync(scheduledRequest, "该定时已停用", currentRun: true);
+            return;
+        }
+        var snapshot = scheduledRequest is null
+            ? WorkflowTaskPlan.CreateSnapshot(selectedTasks ?? settingsForRun.WorkflowTasks ?? [])
+            : ScheduledLaunch.GetWorkflowTasks(settingsForRun, scheduledRequest.Time);
         var enabled = WorkflowTaskPlan.CreateEnabledSnapshot(snapshot);
         if (enabled.Count == 0)
         {
@@ -230,7 +238,8 @@ public sealed class WorkflowRunner(
         {
             RunState state;
             string reason;
-            if ((showCountdown && !await host.WaitForCountdownAsync())
+            if ((showCountdown && !await host.WaitForCountdownAsync(scheduledRequest is null ? []
+                    : tasks.Select(task => ToolCatalog.Get(task.ToolId).Name).ToArray()))
                 || (automaticRerun && (host.IsClosePending || host.IsClosing || monitoringCancellation.IsCancellationRequested)))
             {
                 cancelledByUser = true;
