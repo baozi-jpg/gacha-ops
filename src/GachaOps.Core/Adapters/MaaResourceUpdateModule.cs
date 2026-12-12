@@ -360,9 +360,6 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
                 try
                 {
                     await VerifyTargetAsync(layout, transaction, CancellationToken.None).ConfigureAwait(false);
-                    CleanupFinishedTransaction(layout, transaction);
-                    return MaaResourceRecoveryResult.Committed(
-                        $"MAA 资源事务已恢复提交到 {transaction.TargetVersion}");
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
                                                    or InvalidDataException or JsonException
@@ -375,6 +372,19 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
                             "MAA 资源已提交事务验证失败，已恢复到更新前状态。")
                         : MaaResourceRecoveryResult.Failed(
                             $"MAA 资源已提交事务验证失败且回滚失败：{rollback.Message}");
+                }
+
+                try
+                {
+                    CleanupFinishedTransaction(layout, transaction);
+                    return MaaResourceRecoveryResult.Committed(
+                        $"MAA 资源事务已恢复提交到 {transaction.TargetVersion}");
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+                                                   or InvalidDataException)
+                {
+                    return MaaResourceRecoveryResult.Failed(
+                        $"MAA 资源已提交，事务清理失败，请检查文件占用或权限后重试：{exception.Message}");
                 }
             }
 
