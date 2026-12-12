@@ -108,7 +108,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("版本检查超时覆盖响应正文", ReleaseCheckTimeoutIncludesBodyAsync),
     ("已有工具或缺少路径的生产失败保守结束", ExistingProductionToolBlocksContinuationAsync),
     ("失败订阅异常后清理并隔离下一轮身份", FailureEventCleanupAllowsNextWorkflowAsync),
-    ("未启动且无工具残留的生产失败自动继续", UnstartedProductionFailureContinuesAsync),
+    ("未启动的预检失败仅在确认安全时继续", UnstartedPreflightFailureContinuesAsync),
     ("失败超时结束本通道且跳过记录恰好一次", UnsafeFailureRecordsSkippedOnceAsync),
     ("新设置和缺失设置文件的程序路径为空", ToolPathsDefaultToEmptyAsync),
     ("损坏设置文件会保留原文并返回一次恢复标记", CorruptSettingsIsPreservedAndReportedOnceAsync),
@@ -1198,33 +1198,48 @@ static async Task UnsafeFailureRecordsSkippedOnceAsync()
     }
 }
 
-static async Task UnstartedProductionFailureContinuesAsync()
+static async Task UnstartedPreflightFailureContinuesAsync()
 {
-    using var area = TestArea.Create();
-    foreach (var adapter in new ProcessAutomationAdapter[] { new BetterGiAdapter(), new MaaAdapter(), new MaaEndAdapter() })
+    foreach (var tool in ToolCatalog.All)
+    foreach (var safeToContinue in new[] { true, false })
     {
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         var queue = new AutomationQueueService();
+        var adapter = new PreflightAdapter(tool.Id)
+        {
+            ValidationHandler = _ => ValidationResult.Failure("找不到程序"),
+            SafeToContinue = safeToContinue
+        };
         var nextId = adapter.Id == ToolId.Maa ? ToolId.BetterGi : ToolId.Maa;
         var next = new FakeAdapter(nextId, RunState.Succeeded);
         var records = new List<RunRecord>();
         queue.RunRecorded += records.Add;
-        var missing = area.File($"missing-{Guid.NewGuid():N}.exe");
-        var settings = new AppSettings { BetterGiPath = missing, MaaPath = missing, MaaEndPath = missing };
         var result = await queue.RunAsync([adapter, next],
-            Workflow((adapter.Id, 1), (next.Id, 1)), settings, cancellation.Token);
-        Assert.Equal(1, next.StartCount, "确定未启动的失败不得等待人工，应自动继续");
+            Workflow((adapter.Id, 1), (next.Id, 1)), new AppSettings(), cancellation.Token);
+        Assert.Equal(1, adapter.ValidationCount, "首项应在预检时失败");
+        Assert.Equal(safeToContinue ? 1 : 0, next.StartCount, "仅确认安全时自动继续");
         Assert.Equal(QueueRunResult.NotAllPlannedTasksCompleted, result, "不能掩盖失败");
         Assert.Equal(RunState.Failed, records[0].State, "本项保留失败");
         Assert.Equal(2, records.Count, "失败与后继各一次历史");
+        Assert.Equal(safeToContinue ? RunState.Succeeded : RunState.Skipped, records[1].State, "后继历史应与安全判断一致");
     }
 }
 
 static async Task ExistingProductionToolBlocksContinuationAsync()
 {
+    using var area = TestArea.Create();
     using var current = Process.GetCurrentProcess();
+    var missing = area.File($"missing-{Guid.NewGuid():N}.exe");
+    var missingSettings = new AppSettings { BetterGiPath = missing, MaaPath = missing, MaaEndPath = missing };
+    Assert.True(ProcessSnapshot.IsAnyProcessNameRunning(Path.GetFileName(missing), current.ProcessName),
+        "配置名未命中时也应识别以默认名运行的测试进程");
     foreach (var adapter in new ProcessAutomationAdapter[] { new BetterGiAdapter(), new MaaAdapter(), new MaaEndAdapter() })
     {
+        Assert.False(adapter.Validate(missingSettings).IsValid, "路径不存在时预检必须失败");
+        var defaultRunning = ProcessSnapshot.IsAnyProcessNameRunning(ToolCatalog.Get(adapter.Id).Name, null);
+        Assert.Equal(!defaultRunning, adapter.CanContinueAfterUnstartedFailure(missingSettings),
+            "配置路径不存在时仍须检查默认进程名");
+
         var path = current.MainModule!.FileName;
         var settings = new AppSettings { BetterGiPath = path, MaaPath = path, MaaEndPath = path };
         Assert.False(adapter.CanContinueAfterUnstartedFailure(settings), "只读检查发现工具进程时不得继续");
@@ -10054,6 +10069,10 @@ file sealed class PreflightAdapter(ToolId id) : IAutomationAdapter
     public int ValidationCount => Volatile.Read(ref _validationCount);
 
     public bool IsProcessRunning(AppSettings settings) => false;
+
+    public bool SafeToContinue { get; init; }
+
+    public bool CanContinueAfterUnstartedFailure(AppSettings settings) => SafeToContinue;
 
     public Func<int, ValidationResult>? ValidationHandler { get; init; }
 

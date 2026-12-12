@@ -4,20 +4,13 @@ using GachaOps.Core.Models;
 
 namespace GachaOps.Core.Services;
 
-public sealed record DailySchedule(string Time, bool IsEnabled = true, ToolId[]? ToolIds = null)
-{
-    [System.Text.Json.Serialization.JsonIgnore]
-    public string ToolNames => ToolIds is { Length: > 0 }
-        ? string.Join("、", ToolIds.Select(id => ToolCatalog.Get(id).Name)) : "未选择工具";
-}
+public sealed record DailySchedule(string Time, bool IsEnabled = true, ToolId[]? ToolIds = null);
 
 public sealed record ScheduledRequest(string Time, bool Reminder, DateTimeOffset ReceivedAt);
 
 public static class ScheduledLaunch
 {
     public static readonly TimeSpan TriggerTolerance = TimeSpan.FromSeconds(30);
-    public static IReadOnlyList<string> TimeChoices { get; } = Enumerable.Range(0, 96)
-        .Select(index => TimeOnly.MinValue.AddMinutes(index * 15).ToString("HH:mm", CultureInfo.InvariantCulture)).ToArray();
 
     public static bool TryTime(string? text, out TimeOnly time) => TimeOnly.TryParseExact(
         text, ["H:m", "H:mm", "HH:m", "HH:mm"], CultureInfo.InvariantCulture, DateTimeStyles.None, out time);
