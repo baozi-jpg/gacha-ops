@@ -20,9 +20,6 @@ public sealed record LogCheckpoint(IReadOnlyDictionary<string, long> Offsets)
     internal IReadOnlyDictionary<string, FileState> FileStates { get; init; } =
         new Dictionary<string, FileState>(StringComparer.OrdinalIgnoreCase);
 
-    internal IReadOnlySet<string> UnreadableExistingFiles { get; init; } =
-        new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
     internal readonly record struct FileIdentity(uint VolumeSerialNumber, ulong FileIndex);
 
     internal sealed record FileState(long Offset, FileIdentity? Identity, byte[] ContinuityWindow);

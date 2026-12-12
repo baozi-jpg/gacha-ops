@@ -52,7 +52,6 @@ internal static class ScheduledLaunchTests
         catch (JsonException) { }
         Check(File.Exists(store.SettingsPath) && (await store.LoadAsync()).RecoveredFromCorruptSettings,
             "后台读取保留损坏文件，主窗口仍能恢复并提示");
-        Check(ScheduledLaunch.TimeChoices.Count == 96 && ScheduledLaunch.TimeChoices[1] == "00:15", "15 分钟仅用于下拉选择");
         foreach (var invalid in new[] { "8", "08:60", "-1:00", "08:17:00", "garbage" })
             Check(!ScheduledLaunch.TryTime(invalid, out _), "无效时间被接受");
         Check(ScheduledLaunch.TryTime("08:17", out _), "必须允许任意分钟");

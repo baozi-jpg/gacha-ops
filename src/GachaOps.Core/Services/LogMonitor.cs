@@ -393,13 +393,6 @@ public sealed class LogMonitor
             try
             {
                 using var stream = OpenLogFile(file);
-                if (cursor.UnreadableAtCapture)
-                {
-                    SetBaseline(cursor, stream);
-                    cursor.UnreadableAtCapture = false;
-                    continue;
-                }
-
                 string? inheritedCarry = null;
                 Utf8FileDecodeState? inheritedDecodeState = null;
                 LogCheckpoint.FileState? inheritedFileState = null;
@@ -411,12 +404,6 @@ public sealed class LogMonitor
                     && TryGetRotatedSourcePath(file, out var candidateRotatedSourcePath)
                     && cursors.TryGetValue(candidateRotatedSourcePath, out var sourceCursor))
                 {
-                    if (sourceCursor.UnreadableAtCapture && cursor.PendingSourceState is null)
-                    {
-                        SetBaseline(cursor, stream);
-                        continue;
-                    }
-
                     var candidateOffset = cursor.PendingSourceOffset ?? sourceCursor.Offset;
                     var candidateState = cursor.PendingSourceState ?? sourceCursor.State;
                     offset = candidateOffset ?? 0;
@@ -1077,7 +1064,6 @@ public sealed class LogMonitor
         public FileMetadata? Metadata { get; set; }
         public int SeenInScan { get; set; }
         public long MissingSinceTimestamp { get; set; }
-        public bool UnreadableAtCapture { get; set; }
         public string? PendingCarryBackupPath { get; set; }
         public long? PendingSourceOffset { get; set; }
         public LogCheckpoint.FileState? PendingSourceState { get; set; }
@@ -1102,11 +1088,6 @@ public sealed class LogMonitor
             {
                 checkpoint.FileStates.TryGetValue(file, out var state);
                 Cursors.Add(file, new FileCursor(file) { Offset = offset, State = state });
-            }
-            foreach (var file in checkpoint.UnreadableExistingFiles)
-            {
-                if (Cursors.TryGetValue(file, out var cursor)) cursor.UnreadableAtCapture = true;
-                else Cursors.Add(file, new FileCursor(file) { UnreadableAtCapture = true });
             }
         }
 
