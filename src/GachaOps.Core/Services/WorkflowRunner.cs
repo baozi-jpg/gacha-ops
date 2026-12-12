@@ -26,6 +26,7 @@ public sealed class WorkflowRunner(
     private CancellationTokenSource? _preparationCancellation;
     private RerunSource? _rerunSource;
     private int _scheduledSkipReports;
+    private TaskCompletionSource? _scheduledSkipsDrained;
     private bool _scheduleAdmissionBusy;
 
     public WorkflowRunSummary? LastSummary { get; private set; }
@@ -120,7 +121,11 @@ public sealed class WorkflowRunner(
         }
     }
 
-    public Task WaitForShutdownAsync() => runHistory.WaitForShutdownAsync(_activeWorkflow);
+    public async Task WaitForShutdownAsync()
+    {
+        await runHistory.WaitForShutdownAsync(_activeWorkflow);
+        if (_scheduledSkipsDrained is { } pending) await pending.Task;
+    }
 
     private Task RunExclusiveAsync(bool startedAutomatically, ScheduledRequest? scheduledRequest = null,
         RerunSource? source = null, IReadOnlyList<WorkflowTaskSetting>? selectedTasks = null)
@@ -213,7 +218,6 @@ public sealed class WorkflowRunner(
         var startedAt = DateTimeOffset.Now;
         string? summaryReason = null;
         string? completionWarning = null;
-        const string scheduledSaveFailure = "定时结果保存失败";
         var scheduledResultSaved = true;
         Task? startNotification = null;
         var tasksStarted = 0;
@@ -437,7 +441,7 @@ public sealed class WorkflowRunner(
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
                     scheduledResultSaved = false;
-                    var warning = $"{scheduledSaveFailure}，请查看本轮详情";
+                    var warning = $"{ScheduledRunReport.ResultSaveFailure}，请查看本轮详情";
                     completionWarning = string.IsNullOrEmpty(completionWarning)
                         ? warning
                         : $"{completionWarning}{Environment.NewLine}{warning}";
@@ -470,12 +474,7 @@ public sealed class WorkflowRunner(
                 workflowTasks, runRecords, queueResult, historyPersisted, summaryReason, updateWarnings,
                 tasksStarted: Volatile.Read(ref tasksStarted) != 0,
                 skippedScheduledTime: scheduledDesktopBlocked ? scheduledRequest?.Time : null);
-            if (!scheduledResultSaved)
-                summary = summary with
-                {
-                    Body = $"{summary.Body}{Environment.NewLine}{scheduledSaveFailure}",
-                    Details = $"{scheduledSaveFailure}{Environment.NewLine}{summary.Details}"
-                };
+            if (!scheduledResultSaved) summary = ScheduledRunReport.WithResultSaveFailure(summary);
             if (parentWorkflowRunId is { } parentId)
                 summary = summary with
                 {
@@ -534,7 +533,7 @@ public sealed class WorkflowRunner(
                 }
                 else if (!scheduledResultSaved)
                 {
-                    host.SetStatus($"任务完成，但{scheduledSaveFailure}", WorkflowRunTone.Warning);
+                    host.SetStatus($"任务完成，但{ScheduledRunReport.ResultSaveFailure}", WorkflowRunTone.Warning);
                 }
                 else if (updateWarnings.Count > 0)
                 {
@@ -623,13 +622,14 @@ public sealed class WorkflowRunner(
     private async Task ReportScheduledSkipAsync(ScheduledRequest request, string reason, bool currentRun = false)
     {
         var updateSummary = currentRun || (!IsBusy && !host.IsStartBlocked);
+        var drained = _scheduledSkipsDrained ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
         _scheduledSkipReports++;
-        host.InteractionChanged();
-        var message = $"定时 {request.Time} 已跳过：{reason}";
-        host.SetScheduledStatus(message);
-        host.Restore();
         try
         {
+            host.InteractionChanged();
+            var message = $"定时 {request.Time} 已跳过：{reason}";
+            host.SetScheduledStatus(message);
+            host.Restore();
             var report = await ScheduledRunReport.SkipAsync(host.CurrentSettings, request, reason, dataRoot, historyStore, notifications);
             if (host.IsClosing || host.HasShutdownStarted) return;
             if (updateSummary)
@@ -642,14 +642,18 @@ public sealed class WorkflowRunner(
             }
             await host.RefreshHistoryAsync();
             if (host.IsClosing || host.HasShutdownStarted) return;
-            if (!report.Persisted) message += "\n历史保存失败，本次跳过未完整保存";
+            if (!report.Persisted) message += "\n本次跳过记录未完整保存";
             if (report.Delivery.Error is { } error) message += $"\n通知发送失败：{error}";
             host.Restore();
             host.ShowMessage("定时未运行", message, warning: true);
         }
         finally
         {
-            _scheduledSkipReports--;
+            if (--_scheduledSkipReports == 0)
+            {
+                _scheduledSkipsDrained = null;
+                drained.SetResult();
+            }
             if (!host.IsClosing) host.InteractionChanged();
         }
     }

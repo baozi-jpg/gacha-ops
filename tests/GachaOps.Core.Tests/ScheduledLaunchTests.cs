@@ -516,6 +516,18 @@ internal static class ScheduledLaunchTests
         File.WriteAllText(blockedRoot, "cannot create directory here");
         report = await ScheduledRunReport.SkipAsync(settings, request, "前台变化", blockedRoot, new HistoryStore(blockedRoot), notifications);
         Check(!report.Persisted && report.Summary.Body.Contains("历史保存失败"), "历史失败必须告知窗口保留");
+
+        settings.DailySchedules = [new(request.Time, ToolIds: [ToolId.BetterGi, ToolId.Maa])];
+        var before = handler.Calls;
+        using (File.Open(Path.Combine(root, "scheduled-runs.jsonl"), FileMode.Open, FileAccess.Read, FileShare.None))
+            report = await ScheduledRunReport.SkipAsync(settings, request, "已锁屏", root, history, notifications);
+        var skipped = (await history.ReadAllAsync()).Where(row => row.WorkflowRunId == report.Summary.WorkflowRunId).ToArray();
+        Check(skipped.Length == 2 && skipped.All(row => row.State == RunState.Skipped)
+            && skipped.Select(row => row.ToolId).ToHashSet().SetEquals([ToolId.BetterGi, ToolId.Maa])
+            && skipped.Select(row => row.TaskExecutionId).Distinct().Count() == 2, "定时日志被占用仍逐项保存跳过历史且不重复");
+        Check(!report.Persisted && report.Summary.Body.Contains("定时结果保存失败") && !report.Summary.Body.Contains("历史保存失败")
+            && report.Summary.Details.Contains("定时结果保存失败") && report.Delivery.Sent
+            && handler.LastBody == report.Summary.Body && handler.Calls == before + 1, "仅定时日志失败须如实提示并仅发送一次通知");
     }
 
     private static string NewRoot()
