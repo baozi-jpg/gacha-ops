@@ -33,7 +33,12 @@ public sealed class LogMonitor
         var offsets = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         var fileStates = new Dictionary<string, LogCheckpoint.FileState>(StringComparer.OrdinalIgnoreCase);
         var files = new List<LogFile>();
-        EnumerateLogFiles(source, files, out _);
+        EnumerateLogFiles(source, files, out var readFailed);
+        if (readFailed)
+        {
+            throw new IOException($"无法读取日志目录，已取消启动。请检查目录权限或占用情况：{source.DirectoryPath}");
+        }
+
         foreach (var file in files)
         {
             try
