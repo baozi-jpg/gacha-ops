@@ -720,10 +720,13 @@ public partial class MainWindow : Window
             }
         }
 
-        if (!_workflow.Rows.Select(row => row.ToolId)
-            .SequenceEqual(settings.WorkflowTasks!.Select(task => task.ToolId)))
+        // A newer drag or checkbox edit owns the layout, but only saved tool selections may change membership.
+        var tasks = _workflowRevision > _savedWorkflowRevision
+            ? BuildSelectedWorkflow(settings.WorkflowTasks!.Select(task => task.ToolId).ToArray())
+            : settings.WorkflowTasks!;
+        if (!_workflow.Rows.Select(row => row.ToolId).SequenceEqual(tasks.Select(task => task.ToolId)))
         {
-            _workflow.Load(settings.WorkflowTasks!, settings);
+            _workflow.Load(tasks, settings);
             RefreshWorkflowChannelLists();
             RefreshScheduleToolChoices();
         }
@@ -866,6 +869,11 @@ public partial class MainWindow : Window
         if (UseBetterGiCheckBox.IsChecked == true) selected.Add(ToolId.BetterGi);
         if (UseMaaCheckBox.IsChecked == true) selected.Add(ToolId.Maa);
         if (UseMaaEndCheckBox.IsChecked == true) selected.Add(ToolId.MaaEnd);
+        return BuildSelectedWorkflow(selected);
+    }
+
+    private List<WorkflowTaskSetting> BuildSelectedWorkflow(IReadOnlyCollection<ToolId> selected)
+    {
         var tasks = _workflow.CreateSnapshot().Where(task => selected.Contains(task.ToolId)).ToList();
         foreach (var id in selected)
         {

@@ -10,6 +10,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -314,6 +315,35 @@ internal static class ScheduleSettingsTests
         await CheckSavedAsync(remaining, launchEnabled: false, expectedRegistrations: 8);
         Check(status.Text == "已暂停", "下一次定时改动重新同步");
         Console.WriteLine("PASS: enable, disable, batch edit, removal, and registration failure after commit");
+
+        var workflow = (WorkflowTaskCoordinator)typeof(MainWindow)
+            .GetField("_workflow", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!;
+        var maa = workflow.Rows.Single(row => row.ToolId == ToolId.Maa);
+        var betterGi = workflow.Rows.Single(row => row.ToolId == ToolId.BetterGi);
+        var useEnd = Control<CheckBox>("UseMaaEndCheckBox");
+        await CheckPendingEditAsync(retryPreference, false, maa, 1, true,
+            [new() { ToolId = ToolId.Maa }, new() { ToolId = ToolId.BetterGi }, new() { ToolId = ToolId.MaaEnd, IsEnabled = false }]);
+        await CheckPendingEditAsync(useEnd, false, betterGi, 2, false,
+            [new() { ToolId = ToolId.Maa, IsEnabled = false }, new() { ToolId = ToolId.BetterGi, Channel = 2 }]);
+        await CheckPendingEditAsync(useEnd, true, betterGi, 1, true,
+            [new() { ToolId = ToolId.BetterGi }, new() { ToolId = ToolId.Maa }, new() { ToolId = ToolId.MaaEnd }]);
+        Console.WriteLine("PASS: pending saves preserve workflow order, channels, enabled state and tool selection");
+
+        async Task CheckPendingEditAsync(CheckBox toggle, bool selected, WorkflowTaskRow moved, int channel,
+            bool enableMaa, WorkflowTaskSetting[] expected)
+        {
+            var before = completedWrites;
+            pendingSave = new TaskCompletionSource();
+            Toggle(toggle, selected);
+            Check(!toggle.IsEnabled && workflow.MoveToChannel(moved, channel, 0), "设置尚未保存时重排工作流");
+            maa.IsEnabled = enableMaa;
+            pendingSave.SetResult();
+            pendingSave = null;
+            await WaitForAsync(() => toggle.IsEnabled && completedWrites >= before + 2);
+            var disk = (await store.LoadAsync()).Settings;
+            Check(workflow.CreateSnapshot().SequenceEqual(expected) && disk.WorkflowTasks!.SequenceEqual(expected)
+                && !disk.AutoRerunFailedTasks, "保留保存期间的新顺序、通道与勾选，并按使用开关增删工具");
+        }
 
         T Control<T>(string name) where T : FrameworkElement => (T)window.FindName(name);
         IEnumerable<DailySchedule> Displayed() => list.Children.OfType<ContentPresenter>().Select(row => (DailySchedule)row.Content);
