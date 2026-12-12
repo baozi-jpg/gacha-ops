@@ -111,7 +111,7 @@ public sealed class NotificationService(HttpClient? client = null, MailKit.Net.S
             using var response = await (client ?? DefaultClient).SendAsync(request, timeout.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
                 return new(false, $"{name} 服务返回 HTTP {(int)response.StatusCode}", Channel: channel);
-            using var payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false));
+            using var payload = await ReadResponseJsonAsync(response.Content, timeout.Token).ConfigureAwait(false);
             var root = payload.RootElement;
             var accepted = root.ValueKind == JsonValueKind.Object && (channel == NotificationChannel.Bark
                 ? root.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.Number
@@ -137,6 +137,19 @@ public sealed class NotificationService(HttpClient? client = null, MailKit.Net.S
         catch (JsonException)
         {
             return new(false, $"{name} 响应不是有效的 JSON", Channel: channel);
+        }
+    }
+
+    internal static async Task<JsonDocument> ReadResponseJsonAsync(HttpContent content, CancellationToken token)
+    {
+        try
+        {
+            return JsonDocument.Parse(await content.ReadAsStringAsync(token).ConfigureAwait(false));
+        }
+        catch (InvalidOperationException exception) when (exception.InnerException is ArgumentException)
+        {
+            // HttpContent wraps unsupported charset names. Keep the untrusted header out of diagnostics.
+            throw new JsonException("无法解码通知响应");
         }
     }
 

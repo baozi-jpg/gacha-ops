@@ -153,6 +153,21 @@ internal static class QqNotificationTests
         settings.Ntfy = new() { Topic = "test-topic" };
         var combined = await new NotificationService(http).SendAsync(settings, RunNotificationKind.Result, "测试", "正文");
         Check(combined.Deliveries is { Count: 3 } && combined.Deliveries.Count(item => item.Sent) == 2, "QQ 失败不影响其他渠道");
+        using var badCharset = new HttpClient(new FakeHttp((request, _) =>
+        {
+            if (request.RequestUri!.Host == "ntfy.sh")
+                return Task.FromResult(Json("{\"id\":\"id\",\"event\":\"message\",\"topic\":\"test-topic\"}"));
+            var response = Json(Secret);
+            response.Content.Headers.ContentType!.CharSet = "unknown-" + Token;
+            return Task.FromResult(response);
+        }));
+        combined = await new NotificationService(badCharset).SendAsync(settings, RunNotificationKind.Test, "测试", "正文");
+        Check(combined.Deliveries is { Count: 3 } deliveries && deliveries.Single(item => item.Sent).Channel == NotificationChannel.Ntfy
+            && deliveries.Count(item => item.Error is not null) == 2, "Bark 和 QQ 响应字符集异常不影响 ntfy");
+        var bindFailure = await new QqNotificationService(badCharset).BindAsync(Qq, _ => throw new InvalidOperationException());
+        var failureText = JsonSerializer.Serialize(new { combined, bindFailure });
+        Check(bindFailure.Error is not null && !failureText.Contains(Secret) && !failureText.Contains(Token),
+            "发送和绑定失败均不得泄漏响应内容或字符集");
         using var gatewayHandler = new FakeHttp((request, _) => Task.FromResult(
             request.RequestUri!.AbsolutePath == "/app/getAppAccessToken"
                 ? Json("{\"access_token\":\"" + Token + "\"}") : Json("{\"url\":\"wss://evil.example/websocket\"}")));

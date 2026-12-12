@@ -110,7 +110,7 @@ public sealed class QqNotificationService(HttpClient? client = null)
         JsonDocument payload;
         try
         {
-            payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            payload = await NotificationService.ReadResponseJsonAsync(response.Content, ct).ConfigureAwait(false);
         }
         catch (JsonException) when (!response.IsSuccessStatusCode)
         {

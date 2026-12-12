@@ -7,6 +7,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using GachaOps.Core.Abstractions;
@@ -43,6 +44,7 @@ await WorkflowRunTests.CheckUnselectedRunningToolAsync();
 await WorkflowRunTests.CheckScheduledRerunSnapshotAsync();
 await WorkflowRunTests.CheckTwoChannelStopAsync();
 await WorkflowRunTests.CheckShutdownAsync();
+await WorkflowRunTests.CheckSkipShutdownAsync();
 await WorkflowRunTests.CheckDisabledStartupAsync();
 await WorkflowRunTests.CheckRunSnapshotAsync();
 
@@ -759,6 +761,35 @@ sealed class WorkflowRunTests : IWorkflowRunHost, IDisposable
         Require(fixture.Warnings.Count == 0 && fixture.Countdowns == 0 && fixture.Closes == 0,
             name + ": shutdown does not show completion warnings or request another close or rerun.");
         Console.WriteLine("PASS: " + name);
+    }
+
+    public static async Task CheckSkipShutdownAsync()
+    {
+        using var fixture = new WorkflowRunTests { CurrentSettings = TwoScheduleSettings() };
+        fixture.CurrentSettings.NotificationsEnabled = fixture.CurrentSettings.NotifyRunResult = true;
+        fixture.CurrentSettings.BarkAddress = "https://example.invalid/key";
+        fixture.CreateRunner([]);
+        var access = typeof(HistoryStore).GetField("_fileAccess", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(fixture.History)!;
+        var gate = (SemaphoreSlim)access.GetType().GetProperty("WriteGate")!.GetValue(access)!;
+        await gate.WaitAsync();
+        Task skip, shutdown;
+        try
+        {
+            skip = fixture.HandleScheduleAsync("其他应用处于前台");
+            fixture.IsClosing = true;
+            fixture._monitoring.Cancel();
+            shutdown = fixture.Runner.WaitForShutdownAsync();
+            Require(!skip.IsCompleted && !shutdown.IsCompleted, "Shutdown must wait for independent skip history.");
+        }
+        finally { gate.Release(); }
+        await shutdown.WaitAsync(Timeout);
+        Require(File.Exists(fixture.History.HistoryPath), "Shutdown returned before the skip was saved.");
+        await skip.WaitAsync(Timeout);
+        Require((await fixture.History.ReadAllAsync()).Single() is { ToolId: ToolId.Maa, State: RunState.Skipped }
+            && fixture.Notifications.Titles.Count == 1 && fixture.Warnings.Count == 0 && !fixture.Runner.IsBusy,
+            "Save and notify once without displaying a warning while closing.");
+        Console.WriteLine("PASS: shutdown waits for an independent scheduled skip");
     }
 
     public static async Task CheckDisabledStartupAsync()
