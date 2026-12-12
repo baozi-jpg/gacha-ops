@@ -196,7 +196,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("MAA 资源备份后崩溃及旧阶段均可恢复", MaaResourcePreparedCrashRecoversAsync),
     ("MAA 资源安装状态兼容旧指纹字段", MaaResourceInstallationStateFingerprintCompatibilityAsync),
     ("MAA 资源模拟崩溃后由事务日志恢复", MaaResourceCrashRecoveryRollsBackAsync),
-    ("MAA 资源提交后模拟崩溃会恢复已提交事务", MaaResourceCommittedCrashRecoversAsync),
+    ("MAA 资源提交后清理受阻保留新资源并在解锁后恢复", () => MaaResourceCommittedCrashRecoversAsync(false)),
+    ("MAA 已提交资源损坏时恢复旧版本", () => MaaResourceCommittedCrashRecoversAsync(true)),
     ("MAA 资源回滚失败保留证据并要求恢复", MaaResourceRollbackFailurePreservesEvidenceAsync),
     ("MAA 资源事务路径被篡改为根目录时拒绝清理", MaaResourceTamperedRootPathBlocksRecoveryAsync),
     ("MAA 资源写入开始后取消会等待安全提交", MaaResourceCancellationWaitsAfterWriteStartsAsync),
@@ -262,6 +263,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("历史读取上限只保留最新记录", HistoryLatestLimitKeepsNewestRecordsAsync),
     ("BetterGI 一条龙等待整轮结束标记", BetterGiOneDragonWaitsForGlobalCompletionAsync),
     ("BetterGI 单个配置组结束后完成", BetterGiSingleScriptGroupCompletesAsync),
+    ("BetterGI 分号组名与旧多组配置的识别和冲突保护", BetterGiSemicolonGroupAsync),
     ("BetterGI 多配置组等待全部结束且顺序无关", BetterGiMultipleScriptGroupsWaitForAllAsync),
     ("BetterGI 配置组忽略重复无关和相似名称", BetterGiScriptGroupsRequireExactDistinctMatchesAsync),
     ("BetterGI 配置组内部异常等待可靠结束标记", BetterGiScriptGroupInternalErrorCompletesWithErrorsAsync),
@@ -353,6 +355,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("日志先复制后截断轮换窗口不重读旧日志", CoreReviewRegressionTests.LogMonitorCopyBeforeTruncateDoesNotRereadOldLogAsync),
     ("空扫后截断活动日志保留轮换备份的尾行与 UTF-8 状态", CoreReviewRegressionTests.LogMonitorKeepsBackupTailAfterIdleScanAsync),
     ("捕获检查点时临时锁定的已存在文件解锁后不从零重读旧日志", CoreReviewRegressionTests.LogMonitorLockedFileAtCaptureDoesNotRereadOldEvidenceAsync),
+    ("日志目录锁定时拒绝建立空检查点", LogDirectoryLockedAtCaptureAsync),
     ("完成证据命中但进程非零退出优先判失败", CoreReviewRegressionTests.LogMonitorCompleteOnEvidenceRejectsNonZeroExitAsync),
     ("通道启动前取消为已排队任务写入跳过记录", CoreReviewRegressionTests.QueueCancellationBeforeChannelsRecordsSkippedAsync),
     ("停止后续锁外发布跳过记录在队列返回前收敛", CoreReviewRegressionTests.QueueStopAfterCurrentDrainsSkippedPublishBeforeReturnAsync),
@@ -4227,7 +4230,7 @@ static async Task MaaResourceCrashRecoveryRollsBackAsync()
         "崩溃恢复后应删除事务新增文件");
 }
 
-static async Task MaaResourceCommittedCrashRecoversAsync()
+static async Task MaaResourceCommittedCrashRecoversAsync(bool corruptTarget)
 {
     using var area = TestArea.Create();
     using var fixture = MaaResourceFixture.Create(area, faultInjector: point =>
@@ -4250,6 +4253,26 @@ static async Task MaaResourceCommittedCrashRecoversAsync()
 
     Assert.True(crashed, "测试必须在资源事务持久提交后模拟进程崩溃");
     var recoveryModule = new MaaResourceUpdateModule(fixture.Client, fixture.AppDataRoot);
+    if (corruptTarget)
+    {
+        await File.WriteAllTextAsync(Path.Combine(fixture.ResourceRoot, "battle_data.json"), "corrupt");
+        var rollback = await recoveryModule.RecoverAsync(fixture.MaaPath, CancellationToken.None);
+        Assert.Equal(MaaResourceRecoveryKind.RolledBack, rollback.Kind, "已提交资源校验失败应回滚");
+        Assert.Equal(OldResourceVersion, ReadResourceVersionForTest(fixture.ResourceRoot), "回滚应恢复旧资源");
+        return;
+    }
+
+    var archive = Directory.EnumerateFiles(fixture.AppDataRoot, "MaaResource.zip", SearchOption.AllDirectories).Single();
+    using (File.Open(archive, FileMode.Open, FileAccess.Read, FileShare.None))
+    {
+        var blocked = await recoveryModule.RecoverAsync(fixture.MaaPath, CancellationToken.None);
+        Assert.Equal(MaaResourceRecoveryKind.Failed, blocked.Kind, "清理失败必须阻断启动");
+        Assert.Equal(NewResourceVersion, ReadResourceVersionForTest(fixture.ResourceRoot), "清理失败不得回滚新资源");
+        var path = Directory.EnumerateFiles(fixture.AppDataRoot, "transaction.json", SearchOption.AllDirectories).Single();
+        using var transaction = JsonDocument.Parse(await File.ReadAllTextAsync(path));
+        Assert.Equal("Committed", transaction.RootElement.GetProperty("Phase").GetString(), "清理失败应保留提交状态");
+    }
+
     var recovery = await recoveryModule.RecoverAsync(fixture.MaaPath, CancellationToken.None);
 
     Assert.Equal(MaaResourceRecoveryKind.Committed, recovery.Kind,
@@ -6409,6 +6432,55 @@ static async Task BetterGiSingleScriptGroupCompletesAsync()
         "单个已选择配置组结束后应完成整轮监控");
 }
 
+static async Task BetterGiSemicolonGroupAsync()
+{
+    using var area = TestArea.Create();
+    var exe = area.File("group-test.exe");
+    await File.WriteAllTextAsync(exe, "");
+    var directory = Directory.CreateDirectory(area.File(Path.Combine("User", "ScriptGroup"))).FullName;
+    var adapter = new BetterGiAdapter();
+    var settings = new AppSettings { BetterGiPath = exe, BetterGiMode = "ScriptGroups", BetterGiProfile = "A;B" };
+    await File.WriteAllTextAsync(Path.Combine(directory, "A.json"), "{}");
+    await File.WriteAllTextAsync(Path.Combine(directory, "B.json"), "{}");
+    Assert.True(adapter.Validate(settings).IsValid, "仅有拆分文件时应兼容旧多组配置");
+    var startInfo = adapter.BuildStartInfo(settings);
+    Assert.SequenceEqual(["--startGroups", "A", "B"], startInfo.ArgumentList, "旧多组参数错误");
+
+    // Use an exited test process with the original launch arguments, then change the listing.
+    var source = new LogSource(area.Root, "*.log");
+    using var handle = new AutomationRunHandle(await StartExitedProcessAsync(0), DateTimeOffset.Now, source,
+        new LogMonitor().Capture(source));
+    handle.Process.StartInfo.ArgumentList.Clear();
+    foreach (var argument in startInfo.ArgumentList) handle.Process.StartInfo.ArgumentList.Add(argument);
+    await File.WriteAllTextAsync(Path.Combine(directory, "A;B.json"), "{}");
+    await File.WriteAllLinesAsync(area.File("runtime.log"), ["配置组 A 执行结束", "配置组 B 执行结束"]);
+    var multi = await adapter.MonitorAsync(handle, settings, null, CancellationToken.None);
+    Assert.Equal(RunState.Succeeded, multi.State, "启动后目录变化不能改变本轮等待的配置组");
+
+    var conflict = adapter.Validate(settings);
+    Assert.True(!conflict.IsValid && conflict.Issues.Any(issue => issue.Contains("A;B") && issue.Contains("重命名")),
+        "完整组名与旧多组同时存在时应阻断并提示重命名");
+    try
+    {
+        adapter.BuildStartInfo(settings);
+        throw new InvalidOperationException("存在歧义时不得生成启动参数");
+    }
+    catch (InvalidOperationException exception) when (exception.Message.Contains("A;B")) { }
+
+    settings.BetterGiProfile = "C;D";
+    await File.WriteAllTextAsync(Path.Combine(directory, "C;D.json"), "{}");
+    Assert.True(AssertDiscoverySuccess(ToolDiscoveryService.DiscoverBetterGiProfiles(exe, "ScriptGroups"),
+        "配置组发现").Contains("C;D"), "发现结果应保留分号");
+    Assert.True(adapter.Validate(settings).IsValid, "仅有完整组名时应通过校验");
+    Assert.SequenceEqual(["--startGroups", "C;D"], adapter.BuildStartInfo(settings).ArgumentList, "完整组名不能拆分");
+    var wrong = await RunAdapterLogScenarioWithSettingsAsync(m => new BetterGiAdapter(m), settings, 0,
+        "配置组 C 执行结束", "配置组 D 执行结束");
+    Assert.Equal(RunState.Failed, wrong.State, "拆分后的完成标记不能代替完整组名");
+    var single = await RunAdapterLogScenarioWithSettingsAsync(m => new BetterGiAdapter(m), settings, 0,
+        "配置组 \"C;D\" 执行结束");
+    Assert.Equal(RunState.Succeeded, single.State, "完整组名应匹配单条结束日志");
+}
+
 static async Task BetterGiMultipleScriptGroupsWaitForAllAsync()
 {
     var settings = new AppSettings
@@ -7486,6 +7558,33 @@ static Task MissingLogDirectoryDoesNotBlockPreflightAsync()
     Assert.Equal(0, monitor.Capture(new LogSource(area.File("debug"), "*.log")).Offsets.Count,
         "尚未生成的日志目录应得到空检查点");
     return Task.CompletedTask;
+}
+
+static async Task LogDirectoryLockedAtCaptureAsync()
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(
+        string path, uint access, uint share, nint security, uint creation, uint flags, nint template);
+
+    using var area = TestArea.Create();
+    var directory = Directory.CreateDirectory(area.File("debug")).FullName;
+    await File.WriteAllTextAsync(Path.Combine(directory, "gui.log"), "AllTasksCompleted\n");
+    var monitor = new LogMonitor();
+    var source = new LogSource(directory, "gui.log");
+    var checkpoint = monitor.Capture(source);
+    var result = await monitor.MonitorCoreAsync(() => true, () => 0, DateTimeOffset.Now, source, checkpoint,
+        line => new LogObservation(RunCompleted: line == "AllTasksCompleted"),
+        TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3), null, CancellationToken.None);
+    Assert.Equal(RunState.Failed, result.State, "仅有旧完成标记不能判成功");
+
+    using var locked = CreateFile(directory, 1, 0, 0, 3, 0x02000000, 0);
+    if (locked.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+    try
+    {
+        monitor.Capture(source);
+        throw new InvalidOperationException("目录枚举失败不能按空目录继续启动");
+    }
+    catch (IOException exception) when (exception.Message.Contains("日志目录")) { }
 }
 
 static async Task MaaExitSelfCompletionWaitsForProcessExitAsync()

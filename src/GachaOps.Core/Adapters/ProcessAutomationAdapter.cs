@@ -97,7 +97,7 @@ public abstract class ProcessAutomationAdapter : IAutomationAdapter
         IProgress<string>? progress,
         CancellationToken cancellationToken)
     {
-        var observeLogLine = CreateLogObserver(settings);
+        var observeLogLine = CreateRunLogObserver(settings, handle.Process);
         return _logMonitor.MonitorAsync(
             handle.Process,
             handle.StartedAt,
@@ -118,6 +118,9 @@ public abstract class ProcessAutomationAdapter : IAutomationAdapter
     protected abstract void AddArguments(ProcessStartInfo startInfo, AppSettings settings);
 
     protected abstract Func<string, LogObservation> CreateLogObserver(AppSettings settings);
+
+    protected virtual Func<string, LogObservation> CreateRunLogObserver(AppSettings settings, Process process) =>
+        CreateLogObserver(settings);
 
     protected abstract CompletionFinalizationPolicy GetCompletionFinalizationPolicy(AppSettings settings);
 

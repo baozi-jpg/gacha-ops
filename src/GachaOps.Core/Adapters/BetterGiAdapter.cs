@@ -52,7 +52,7 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
         if (string.Equals(settings.BetterGiMode, "ScriptGroups", StringComparison.OrdinalIgnoreCase))
         {
             startInfo.ArgumentList.Add("--startGroups");
-            foreach (var group in SplitGroups(settings.BetterGiProfile))
+            foreach (var group in ResolveGroups(settings))
             {
                 startInfo.ArgumentList.Add(group);
             }
@@ -64,17 +64,23 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
         startInfo.ArgumentList.Add(settings.BetterGiProfile.Trim());
     }
 
-    protected override Func<string, LogObservation> CreateLogObserver(AppSettings settings)
+    protected override Func<string, LogObservation> CreateRunLogObserver(AppSettings settings, Process process) =>
+        process.StartInfo.ArgumentList is ["--startGroups", ..] arguments
+            ? CreateObserver(arguments.Skip(1))
+            : CreateLogObserver(settings);
+
+    protected override Func<string, LogObservation> CreateLogObserver(AppSettings settings) =>
+        CreateObserver(string.Equals(settings.BetterGiMode, "ScriptGroups", StringComparison.OrdinalIgnoreCase)
+            ? ResolveGroups(settings)
+            : null);
+
+    private static Func<string, LogObservation> CreateObserver(IEnumerable<string>? groups)
     {
-        var scriptGroupsMode = string.Equals(
-            settings.BetterGiMode,
-            "ScriptGroups",
-            StringComparison.OrdinalIgnoreCase);
         Dictionary<string, int>? pendingGroupCounts = null;
-        if (scriptGroupsMode)
+        if (groups is not null)
         {
             pendingGroupCounts = new Dictionary<string, int>(StringComparer.Ordinal);
-            foreach (var group in SplitGroups(settings.BetterGiProfile))
+            foreach (var group in groups)
             {
                 pendingGroupCounts[group] = pendingGroupCounts.TryGetValue(group, out var count)
                     ? count + 1
@@ -89,9 +95,9 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
                 return default;
 
             var runCompleted = false;
-            if (scriptGroupsMode)
+            if (pendingGroupCounts is not null)
             {
-                if (pendingGroupCounts is { Count: > 0 }
+                if (pendingGroupCounts.Count > 0
                     && GetCompletedScriptGroupName(line) is { } completedGroup
                     && pendingGroupCounts.TryGetValue(completedGroup, out var remaining))
                 {
@@ -192,7 +198,17 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
 
         if (string.Equals(settings.BetterGiMode, "ScriptGroups", StringComparison.OrdinalIgnoreCase))
         {
-            var groups = SplitGroups(settings.BetterGiProfile);
+            IReadOnlyList<string> groups;
+            try
+            {
+                groups = ResolveGroups(settings);
+            }
+            catch (InvalidOperationException exception)
+            {
+                issues.Add(exception.Message);
+                return;
+            }
+
             if (groups.Count == 0)
             {
                 issues.Add("尚未选择 BetterGI 配置。");
@@ -251,9 +267,27 @@ public sealed class BetterGiAdapter : ProcessAutomationAdapter
         && !name.Contains(Path.AltDirectorySeparatorChar)
         && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
 
-    private static IReadOnlyList<string> SplitGroups(string value)
+    private static IReadOnlyList<string> ResolveGroups(AppSettings settings)
     {
-        return value.Split([';', '|'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var name = settings.BetterGiProfile.Trim();
+        var groups = name.Split([';', '|'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (!name.Contains(';') || !IsSafeProfileName(name) || groups.Length == 0
+            || string.IsNullOrWhiteSpace(settings.BetterGiPath))
+        {
+            return groups;
+        }
+
+        // A semicolon is both a valid filename character and a legacy group separator.
+        var discovery = ToolDiscoveryService.DiscoverBetterGiProfiles(settings.BetterGiPath, "ScriptGroups");
+        if (discovery is DiscoveryOutcome.Failure failure)
+            throw new InvalidOperationException(failure.Error);
+
+        var names = ((DiscoveryOutcome.Success)discovery).Candidates;
+        if (!names.Contains(name, StringComparer.OrdinalIgnoreCase)) return groups;
+        if (groups.All(group => names.Contains(group, StringComparer.OrdinalIgnoreCase)))
+            throw new InvalidOperationException($"BetterGI 无法区分配置组“{name}”和用分号分隔的多个配置组。请重命名含分号的配置组后重新选择。");
+
+        return [name];
     }
 
     private static bool HasSelfExitCompletionAction(AppSettings settings)
