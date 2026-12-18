@@ -188,6 +188,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("MAA 资源第二次更新只备份和写入变化文件", MaaResourceSecondUpdateOnlyTouchesChangedFilesAsync),
     ("MAA 资源纯 commit 更新不写入资源文件", MaaResourceCommitOnlyUpdateWritesNoResourceFilesAsync),
     ("MAA 资源网络检查和下载只重试一次", MaaResourceNetworkRetriesOnceAsync),
+    ("MAA 资源下载进度刷新超时，停滞后只重试一次", MaaResourceDownloadTimeoutAsync),
     ("MAA 资源下载取消不会写入 resource", MaaResourceDownloadCancellationDoesNotWriteAsync),
     ("MAA 资源归档拒绝路径攻击和无效版本", MaaResourceArchiveValidationRejectsUnsafeInputsAsync),
     ("MAA 资源更新保留自定义文件并覆盖官方文件", MaaResourceUpdatePreservesCustomFilesAsync),
@@ -3971,6 +3972,47 @@ static async Task MaaResourceNetworkRetriesOnceAsync()
 
     Assert.True(failed, "连续网络失败应阻止资源检查");
     Assert.Equal(2, failedFixture.Handler.BranchCount, "连续失败也不得超过两次尝试");
+}
+
+static async Task MaaResourceDownloadTimeoutAsync()
+{
+    using var area = TestArea.Create();
+    using var fixture = MaaResourceFixture.Create(area);
+    var module = new MaaResourceUpdateModule(fixture.Client, fixture.AppDataRoot)
+    {
+        ArchiveIdleTimeout = TimeSpan.FromMilliseconds(500)
+    };
+    var plan = await module.CheckAsync(fixture.MaaPath, CancellationToken.None);
+    fixture.Handler.SlowDownload = true;
+    var result = await module.UpdateAsync(fixture.MaaPath, plan, CancellationToken.None);
+    Assert.True(result.Succeeded, $"持续有下载进度时应完成更新：{result.Message}");
+    Assert.Equal(1, fixture.Handler.DownloadCount, "持续有进度时不应重新下载");
+
+    using var stalled = MaaResourceFixture.Create(area, "停滞下载");
+    stalled.Handler.BlockDownloads = true;
+    var stalledModule = new MaaResourceUpdateModule(stalled.Client, stalled.AppDataRoot)
+    {
+        ArchiveIdleTimeout = TimeSpan.FromMilliseconds(100)
+    };
+    using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var stalledPlan = await stalledModule.CheckAsync(stalled.MaaPath, guard.Token);
+    var failed = await stalledModule.UpdateAsync(stalled.MaaPath, stalledPlan, guard.Token);
+    Assert.True(!failed.Succeeded && !failed.Cancelled, "下载停滞应超时失败");
+    Assert.Equal(2, stalled.Handler.DownloadCount, "超时只应重试一次");
+    Assert.Equal(OldResourceVersion, ReadResourceVersionForTest(stalled.ResourceRoot), "超时不得写入资源");
+    var audit = Directory.GetFiles(stalled.AppDataRoot, "audit.jsonl", SearchOption.AllDirectories).Single();
+    using var entry = JsonDocument.Parse(File.ReadLines(audit).Single());
+    Assert.Equal("DownloadFailed", entry.RootElement.GetProperty("Outcome").GetString(), "应记录下载失败");
+    Assert.True(entry.RootElement.GetProperty("Error").GetString()!.Contains("未收到数据"), "应记录停滞原因");
+
+    stalled.Handler.BlockDownloads = false;
+    stalled.Handler.SlowDownload = true;
+    var bounded = new MaaResourceUpdateModule(stalled.Client, stalled.AppDataRoot)
+    {
+        ArchiveDownloadTimeout = TimeSpan.FromMilliseconds(350)
+    };
+    var expired = await bounded.UpdateAsync(stalled.MaaPath, stalledPlan, guard.Token);
+    Assert.True(!expired.Succeeded && expired.Message.Contains("下载总时长"), "持续有进度也应受总时限约束");
 }
 
 static async Task MaaResourceDownloadCancellationDoesNotWriteAsync()
@@ -10476,6 +10518,15 @@ file static class MaaResourceTestData
     }
 }
 
+file sealed class SlowArchiveStream(byte[] archive) : MemoryStream(archive)
+{
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        await Task.Delay(100, cancellationToken);
+        return await base.ReadAsync(buffer[..Math.Min(buffer.Length, (int)Length / 8)], cancellationToken);
+    }
+}
+
 file sealed class MaaResourceFixture : IDisposable
 {
     private MaaResourceFixture(
@@ -10575,6 +10626,8 @@ file sealed class MaaResourceTestHttpHandler : HttpMessageHandler
 
     public int FailDownloadRequests { get; set; }
 
+    public bool SlowDownload { get; set; }
+
     public bool BlockDownloads { get; set; }
 
     public int BranchCount { get; private set; }
@@ -10647,7 +10700,7 @@ file sealed class MaaResourceTestHttpHandler : HttpMessageHandler
 
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new ByteArrayContent(archive)
+                Content = SlowDownload ? new StreamContent(new SlowArchiveStream(archive)) : new ByteArrayContent(archive)
             };
             response.Content.Headers.ContentType = new("application/zip");
             return response;
