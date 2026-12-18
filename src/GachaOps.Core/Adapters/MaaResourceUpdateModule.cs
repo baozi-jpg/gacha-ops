@@ -20,7 +20,8 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
     private const int CurrentSchemaVersion = 1;
     private const int FileBufferSize = 64 * 1024;
     private static readonly TimeSpan MetadataRequestTimeout = TimeSpan.FromSeconds(10);
-    private static readonly TimeSpan ArchiveDownloadTimeout = TimeSpan.FromSeconds(45);
+    internal TimeSpan ArchiveIdleTimeout { get; init; } = TimeSpan.FromSeconds(45);
+    internal TimeSpan ArchiveDownloadTimeout { get; init; } = TimeSpan.FromMinutes(5);
 
     private static readonly string[] RequiredResourceFiles =
     [
@@ -191,7 +192,16 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
             await SaveTransactionAsync(layout, transaction, CancellationToken.None).ConfigureAwait(false);
             CreateDirectorySafe(stagingRoot);
 
-            await DownloadArchiveAsync(plan.Commit, archivePath, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await DownloadArchiveAsync(plan.Commit, archivePath, cancellationToken).ConfigureAwait(false);
+            }
+            catch (HttpRequestException exception)
+            {
+                await TryAppendAuditAsync(layout, transaction, "DownloadFailed", exception.Message)
+                    .ConfigureAwait(false);
+                throw;
+            }
             cancellationToken.ThrowIfCancellationRequested();
             var package = await ExtractAndValidateArchiveAsync(
                 archivePath,
@@ -606,9 +616,11 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         {
             cancellationToken.ThrowIfCancellationRequested();
             DeleteFileIfExists(archivePath);
+            using var deadline = new CancellationTokenSource(ArchiveDownloadTimeout);
             using var attemptCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken);
-            attemptCancellation.CancelAfter(ArchiveDownloadTimeout);
+                cancellationToken, deadline.Token);
+            attemptCancellation.CancelAfter(ArchiveIdleTimeout);
+            long received = 0;
             try
             {
                 using var request = CreateGitHubRequest(
@@ -629,7 +641,11 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
                     FileShare.None,
                     bufferSize: 1,
                     FileOptions.Asynchronous | FileOptions.SequentialScan);
-                await TransferAsync(source, destination, hash: null, attemptCancellation.Token).ConfigureAwait(false);
+                await TransferAsync(source, destination, hash: null, attemptCancellation.Token, length =>
+                {
+                    received = length;
+                    attemptCancellation.CancelAfter(ArchiveIdleTimeout);
+                }).ConfigureAwait(false);
                 await destination.FlushAsync(attemptCancellation.Token).ConfigureAwait(false);
                 if (destination.Length == 0)
                 {
@@ -645,9 +661,10 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
             }
             catch (OperationCanceledException exception)
             {
-                lastError = new TimeoutException(
-                    $"MAA 官方资源下载超过 {ArchiveDownloadTimeout.TotalSeconds:0} 秒。",
-                    exception);
+                var reason = deadline.IsCancellationRequested
+                    ? $"下载总时长超过 {ArchiveDownloadTimeout.TotalSeconds:0} 秒"
+                    : $"连续 {ArchiveIdleTimeout.TotalSeconds:0} 秒未收到数据";
+                lastError = new TimeoutException($"MAA 官方资源{reason}，已接收 {received} 字节。", exception);
                 DeleteFileIfExists(archivePath);
                 if (attempt == 2)
                 {
@@ -1469,7 +1486,8 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
         Stream source,
         Stream? destination,
         IncrementalHash? hash,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<long>? progress = null)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(FileBufferSize);
         try
@@ -1482,6 +1500,7 @@ internal sealed class MaaResourceUpdateModule : IMaaResourceUpdateModule
                     await destination.WriteAsync(memory[..read], cancellationToken).ConfigureAwait(false);
                 hash?.AppendData(buffer, 0, read);
                 length += read;
+                progress?.Invoke(length);
             }
             return length;
         }
