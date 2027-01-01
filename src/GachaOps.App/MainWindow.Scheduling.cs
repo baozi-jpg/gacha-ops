@@ -4,6 +4,7 @@ using System.Security.Principal;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Threading;
 using GachaOps.Core.Models;
 using GachaOps.Core.Services;
 
@@ -15,6 +16,9 @@ public partial class MainWindow
     private readonly ScheduledRequest? _initialScheduledRequest;
     private readonly string? _initialScheduledForegroundBlock;
     private ScheduledTaskRegistration.SynchronizationResult? _scheduleRegistration;
+    private readonly object _scheduledRequestGate = new();
+    private int _pendingScheduledRequests;
+    private TaskCompletionSource? _scheduledRequestsDrained;
     private bool _initializationComplete;
     private string? _editingScheduleTime;
     private bool _scheduleToolChoicesEdited;
@@ -83,12 +87,26 @@ public partial class MainWindow
             || !ReadScheduleToolChoices().SequenceEqual(ids);
     }
 
+    private void ShowUnsavedScheduleEditor(bool focusHour)
+    {
+        SchedulePage.IsSelected = true;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_isClosing || !ScheduleEditor.IsVisible) return;
+            ScheduleScroll.UpdateLayout();
+            ScheduleEditor.BringIntoView();
+            if (focusHour && ScheduleHour.IsEnabled) ScheduleHour.Focus();
+        }, DispatcherPriority.Loaded);
+    }
+
+    private bool ConfirmDiscardScheduleChanges() =>
+        !HasScheduleChanges() || AppDialog.ShowModal(this, "放弃未保存的修改？",
+            $"{_editingScheduleTime ?? "新增时刻"} 的修改尚未保存。", AppDialogKind.Warning,
+            confirmAction: "放弃修改", cancelAction: "继续编辑") == true;
+
     private void OpenScheduleEditor(DailySchedule? item)
     {
-        if (!CanEditSchedule()) return;
-        if (HasScheduleChanges() && AppDialog.ShowModal(this, "放弃未保存的修改？",
-                $"{_editingScheduleTime ?? "新增时刻"} 的修改尚未保存。", AppDialogKind.Warning,
-                confirmAction: "放弃修改", cancelAction: "继续编辑") != true) return;
+        if (!CanEditSchedule() || !ConfirmDiscardScheduleChanges()) return;
         if (!CanEditSchedule()) return;
 
         _editingScheduleTime = item?.Time;
@@ -307,9 +325,34 @@ public partial class MainWindow
             await SaveScheduleEditAsync(rows: _settings.DailySchedules.Where(row => row.Time != item.Time).ToList());
     }
 
+    private bool ConfirmToolRemoval(CheckBox toggle, ToolId tool)
+    {
+        var affected = _settings.DailySchedules.Where(row => row.ToolIds?.Contains(tool) == true).ToArray();
+        if (affected.Length == 0) return true;
+
+        // Other saves can run inside the modal dispatcher. Keep the saved choice until confirmed.
+        toggle.IsChecked = true;
+        var times = string.Join("、", affected.Select(row => row.Time));
+        var disabled = affected.Where(row => row.IsEnabled && row.ToolIds!.Length == 1).Select(row => row.Time).ToArray();
+        var message = $"将从 {times} 的定时任务中移除 {ToolName(tool)}。";
+        if (disabled.Length > 0) message += $"\n{string.Join("、", disabled)} 将因没有工具而停用。";
+        message += "\n重新勾选“使用”不会恢复这些安排。";
+        if (AppDialog.ShowModal(this, $"取消使用 {ToolName(tool)}？", message, AppDialogKind.Warning,
+                confirmAction: "取消使用", cancelAction: "保留工具") != true || !CanAutoSaveSettings()) return false;
+        toggle.IsChecked = false;
+        return true;
+    }
+
+    // Tool membership and schedule edits both replace the saved schedule lists.
+    private void SetScheduleAndToolEditingEnabled(bool enabled)
+    {
+        ScheduleSettingsPanel.IsEnabled = enabled;
+        UseBetterGiCheckBox.IsEnabled = UseMaaCheckBox.IsEnabled = UseMaaEndCheckBox.IsEnabled = enabled;
+    }
+
     private async Task<bool> SaveScheduleEditAsync(bool? enabled = null, List<DailySchedule>? rows = null)
     {
-        ScheduleSettingsPanel.IsEnabled = false;
+        SetScheduleAndToolEditingEnabled(false);
         try
         {
             if (await SaveSettingsFromControlsAsync(scheduleChange: (enabled, rows)) is not null)
@@ -322,7 +365,7 @@ public partial class MainWindow
         }
         finally
         {
-            ScheduleSettingsPanel.IsEnabled = true;
+            SetScheduleAndToolEditingEnabled(true);
         }
     }
 
@@ -344,8 +387,7 @@ public partial class MainWindow
         _scheduleRegistration = null;
         try
         {
-            var registration = settingsSaved ? _synchronizeScheduledTasks(settings)
-                : await Task.Run(() => _synchronizeScheduledTasks(settings));
+            var registration = await Task.Run(() => _synchronizeScheduledTasks(settings));
             if (_isClosing) return;
             if (registration.Failures.Count > 0)
             {
@@ -382,7 +424,66 @@ public partial class MainWindow
         return ScheduledTaskRegistration.Synchronize(settings, executable, sid);
     }
 
-    internal Task HandleScheduledRequestAsync(ScheduledRequest request, string? foregroundBlock) =>
-        _runner.HandleScheduledRequestAsync(request, foregroundBlock, _initializationComplete,
-            _scheduleRegistration?.RegisteredRunTimes.Contains(request.Time) == true);
+    internal void BeginScheduledRequest()
+    {
+        lock (_scheduledRequestGate) _pendingScheduledRequests++;
+    }
+
+    private void EndScheduledRequest()
+    {
+        lock (_scheduledRequestGate)
+        {
+            if (--_pendingScheduledRequests != 0) return;
+            _scheduledRequestsDrained?.TrySetResult();
+            _scheduledRequestsDrained = null;
+        }
+    }
+
+    private Task WaitForPendingScheduledRequestsAsync()
+    {
+        lock (_scheduledRequestGate)
+        {
+            if (_pendingScheduledRequests == 0) return Task.CompletedTask;
+            _scheduledRequestsDrained ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+            return _scheduledRequestsDrained.Task;
+        }
+    }
+
+    internal void PostScheduledRequest(ScheduledRequest request)
+    {
+        // The pipe acknowledges receipt as soon as this callback returns.
+        BeginScheduledRequest();
+        if (Dispatcher.HasShutdownStarted)
+        {
+            EndScheduledRequest();
+            return;
+        }
+        Dispatcher.BeginInvoke(() => _ = ProcessScheduledRequestAsync(request, ScheduledDesktopGuard.Check()),
+            DispatcherPriority.Background);
+    }
+
+    internal Task HandleScheduledRequestAsync(ScheduledRequest request, string? foregroundBlock)
+    {
+        BeginScheduledRequest();
+        return ProcessScheduledRequestAsync(request, foregroundBlock);
+    }
+
+    private async Task ProcessScheduledRequestAsync(ScheduledRequest request, string? foregroundBlock)
+    {
+        try
+        {
+            // Wait for both the settings write and its registration, then let the runner save independently.
+            if (_initializationComplete)
+            {
+                await _settingsSaveGate.WaitAsync();
+                _settingsSaveGate.Release();
+            }
+            await _runner.HandleScheduledRequestAsync(request, foregroundBlock, _initializationComplete,
+                _scheduleRegistration?.RegisteredRunTimes.Contains(request.Time) == true);
+        }
+        finally
+        {
+            EndScheduledRequest();
+        }
+    }
 }

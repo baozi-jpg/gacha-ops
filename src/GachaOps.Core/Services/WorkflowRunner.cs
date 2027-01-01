@@ -17,7 +17,7 @@ public sealed class WorkflowRunner(
     TimeProvider? scheduleClock = null)
 {
     public const string SettingsSaveFailureReason = "设置未保存，本次任务未启动";
-    public const string StopAfterCurrentMessage = "已停止后续任务；当前任务会继续运行";
+    public const string StopAfterCurrentMessage = "已停止后续任务，当前任务会继续运行";
 
     private readonly TimeProvider _scheduleClock = scheduleClock ?? TimeProvider.System;
     private readonly AutomationQueueService _queue = new();
@@ -169,7 +169,7 @@ public sealed class WorkflowRunner(
             return;
         }
 
-        if (host.IsClosePending || host.IsClosing) return;
+        if (host.IsStartBlocked || monitoringCancellation.IsCancellationRequested) return;
 
         // Manual reruns keep the original tool configurations and read current run preferences.
         var settingsForRun = source is null ? settings.CreateRunSnapshot(null)
@@ -193,6 +193,8 @@ public sealed class WorkflowRunner(
                 return;
             }
             await SummarizeUnstartedRunAsync(settingsForRun, reason);
+            await host.WaitForCloseConfirmationAsync();
+            if (host.IsStartBlocked || monitoringCancellation.IsCancellationRequested) return;
             if (startedAutomatically) host.Restore();
             host.ShowMessage("没有已启用任务",
                 snapshot.Count == 0 ? "请先在设置中选择使用的工具。" : "请先在总览中启用至少一个任务。", warning: false);
@@ -242,13 +244,19 @@ public sealed class WorkflowRunner(
         {
             RunState state;
             string reason;
-            if ((showCountdown && !await host.WaitForCountdownAsync(scheduledRequest is null ? []
-                    : tasks.Select(task => ToolCatalog.Get(task.ToolId).Name).ToArray()))
-                || (automaticRerun && (host.IsClosePending || host.IsClosing || monitoringCancellation.IsCancellationRequested)))
+            bool StartBlocked() => host.IsStartBlocked || monitoringCancellation.IsCancellationRequested;
+            var cancelled = StartBlocked();
+            if (showCountdown && !cancelled)
+            {
+                var confirmed = await host.WaitForCountdownAsync(scheduledRequest is null ? []
+                    : tasks.Select(task => ToolCatalog.Get(task.ToolId).Name).ToArray());
+                cancelled = !confirmed || StartBlocked();
+            }
+            if (cancelled)
             {
                 cancelledByUser = true;
                 state = RunState.Cancelled;
-                reason = "已取消本次自动运行";
+                reason = startedAutomatically ? "已取消本次自动运行" : "已取消本次运行";
             }
             else if ((scheduledRequest is not null || automaticRerun)
                 && host.CheckDesktop(requireIdleForeground: !automaticRerun) is { } desktopBlock)
@@ -385,9 +393,15 @@ public sealed class WorkflowRunner(
                     host.SetStatus("任务队列正在运行", WorkflowRunTone.Information);
                     if (!startedAutomatically) host.Minimize();
 
-                    var runTask = _queue.RunAsync(adapters, prepared.RunnableTasks, settingsForRun, monitoringCancellation,
-                        prepared.WorkflowRunId);
-                    queueResult = await runTask;
+                    try
+                    {
+                        queueResult = await _queue.RunAsync(adapters, prepared.RunnableTasks, settingsForRun,
+                            monitoringCancellation, prepared.WorkflowRunId);
+                    }
+                    finally
+                    {
+                        host.QueueControlsChanged(canStop: false);
+                    }
                     if (_queue.StartupBlockReason is { } blockReason)
                     {
                         historyPersisted = await runHistory.WaitForWritesAsync();
@@ -467,7 +481,7 @@ public sealed class WorkflowRunner(
                 queueResult = QueueRunResult.AllPlannedTasksCompleted;
             shouldRerunAutomatically = scheduledResultSaved && WorkflowAutomationPolicy.ShouldRerunAutomatically(
                 settingsForRun, parentWorkflowRunId is not null, queueFinished, historyPersisted,
-                cancelledByUser || stopRequested || host.IsClosePending || host.IsClosing
+                cancelledByUser || stopRequested || host.IsStartBlocked
                     || monitoringCancellation.IsCancellationRequested,
                 runRecords, updateWarnings);
             var summary = WorkflowRunSummary.Create(workflowRunId, startedAt, endedAt,
@@ -551,7 +565,7 @@ public sealed class WorkflowRunner(
             || host.HasShutdownStarted;
         if (shutdownCancellationRequested || cancelledByUser) return;
 
-        if (shouldRerunAutomatically && !host.IsClosePending)
+        if (shouldRerunAutomatically && !host.IsStartBlocked)
         {
             await RunRoundAsync(rerunTasks, settingsForRun, startedAutomatically: true,
                 parentWorkflowRunId: workflowRunId, automaticRerun: true);
@@ -564,6 +578,8 @@ public sealed class WorkflowRunner(
             {
                 if (scheduledDesktopBlocked)
                 {
+                    await host.WaitForCloseConfirmationAsync();
+                    if (host.IsClosing || monitoringCancellation.IsCancellationRequested || host.HasShutdownStarted) return;
                     host.Restore();
                     host.ShowMessage(automaticRerun ? "自动补做未运行" : "定时未运行", completionWarning, warning: true);
                 }
@@ -604,11 +620,12 @@ public sealed class WorkflowRunner(
 
     private async Task WarnAndOfferRerunAsync(string message)
     {
+        await host.WaitForCloseConfirmationAsync();
         if (host.IsClosing || monitoringCancellation.IsCancellationRequested || host.HasShutdownStarted) return;
 
         host.Restore();
         var source = _rerunSource;
-        var canRerun = !IsPreparing && !_queue.IsRunning && !host.IsClosePending
+        var canRerun = !IsPreparing && !_queue.IsRunning && !host.IsStartBlocked
             && _scheduledSkipReports == 0 && source is not null;
         if (host.ShowMessage("运行提醒", message, warning: true, offerRerun: canRerun) && canRerun
             && !host.IsStartBlocked && _scheduledSkipReports == 0 && _rerunSource == source)
@@ -641,6 +658,7 @@ public sealed class WorkflowRunner(
                 host.SetStatus(message, WorkflowRunTone.Warning);
             }
             await host.RefreshHistoryAsync();
+            await host.WaitForCloseConfirmationAsync();
             if (host.IsClosing || host.HasShutdownStarted) return;
             if (!report.Persisted) message += "\n本次跳过记录未完整保存";
             if (report.Delivery.Error is { } error) message += $"\n通知发送失败：{error}";

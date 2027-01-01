@@ -188,12 +188,22 @@ internal static class CoreReviewRegressionTests
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("无法确定测试进程路径。");
         var settings = new AppSettings { MaaPath = executable };
         Check(adapter.IsProcessRunning(settings), "适配器应识别当前测试进程。");
+        var fixture = area.File(Path.GetFileName(executable));
+        File.WriteAllBytes(fixture, []);
+        var issues = adapter.Validate(new AppSettings { MaaPath = fixture }).Issues;
+        Check(issues.Any(issue => issue.Contains("已经在运行")) && issues.Contains("找不到 MAA 配置文件。"),
+            "有效路径应同时报告运行中的同名进程和缺失的配置文件。");
         Check(!ProcessSnapshot.IsAnyProcessNameRunning($"gachaops-missing-{Guid.NewGuid():N}", null),
             "随机生成且未启动的进程名不应被识别为运行中。");
         settings.MaaPath = area.File($"gachaops-missing-{Guid.NewGuid():N}.exe");
         if (!ProcessSnapshot.IsAnyProcessNameRunning(ToolCatalog.Get(ToolId.Maa).Name, null))
         {
             Check(!adapter.IsProcessRunning(settings), "配置名和默认名均不存在时，适配器应返回未运行。");
+            Check(adapter.Validate(new AppSettings()).Issues is ["MAA 尚未选择程序位置。"]
+                && adapter.Validate(new AppSettings { MaaProfile = string.Empty }).Issues is ["MAA 尚未选择程序位置。"],
+                "未选择路径时，无论配置名是否为空都只应报告路径问题。");
+            Check(adapter.Validate(settings).Issues is [var missing] && missing.Contains(settings.MaaPath),
+                "路径不存在时不应派生配置文件错误。");
         }
 
         Check(ProcessSnapshot.FindProcessesByPaths([settings.MaaPath, executable]).Any(match => match.Id == current.Id
@@ -828,6 +838,7 @@ internal static class CoreReviewRegressionTests
             };
             var run = runner.RunManualAsync();
             await entered.Task.WaitAsync(TestTimeout);
+            Check(host.CanStop, "队列运行中应允许停止后续任务");
             runner.StopAfterCurrent();
             release.SetResult();
             await run.WaitAsync(TestTimeout);
@@ -881,6 +892,75 @@ internal static class CoreReviewRegressionTests
             await run.WaitAsync(TestTimeout);
 
             Check(notifHandler.SendCount == 0, "监控取消后即使 IsClosing 尚未置位也不得外发结果通知");
+        }
+
+        using (var area = TestArea.Create())
+        {
+            var host = new StubWorkflowHost { CurrentSettings = new() { WorkflowTasks = [new() { ToolId = ToolId.Maa }] } };
+            host.OnSave = () => host.LifecycleLocked = true;
+            var validated = false;
+            var adapter = new StubAdapter(ToolId.Maa)
+            {
+                ValidateHandler = () => { validated = true; return ValidationResult.Success(); }
+            };
+            var history = new HistoryStore(area.Root);
+            var crash = new CrashLogStore(area.Root);
+            var runner = new WorkflowRunner(host, [adapter], new ToolUpdateCoordinator([], new ToolUpdateStateStore(area.Root)),
+                new WorkflowRunHistory(history, crash), history, crash, new NotificationService(new HttpClient(new StubNotificationHandler())),
+                area.Root, CancellationToken.None);
+            await runner.RunManualAsync().WaitAsync(TestTimeout);
+            Check(host.IsStartBlocked && !host.IsClosePending && host.Rounds == 0 && !validated,
+                "保存期间进入关闭确认时不得开始新轮次或预检");
+        }
+
+        foreach (var closing in new[] { false, true })
+        {
+            using var area = TestArea.Create();
+            var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var decision = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var host = new StubWorkflowHost
+            {
+                CurrentSettings = new()
+                {
+                    WorkflowTasks = [new() { ToolId = ToolId.Maa }],
+                    NotificationsEnabled = true, NotifyRunResult = true,
+                    Bark = new() { IsEnabled = true, ServerAddress = "https://example.invalid", DeviceKey = "key" }
+                },
+                CloseConfirmation = () => { waiting.TrySetResult(); return decision.Task; },
+                AcceptRerun = true
+            };
+            var attempts = 0;
+            var adapter = new StubAdapter(ToolId.Maa)
+            {
+                MonitorAsyncHandler = _ =>
+                {
+                    if (++attempts == 1)
+                    {
+                        host.LifecycleLocked = true;
+                        return Task.FromResult(new RunResult(RunState.CompletedWithErrors, "执行异常"));
+                    }
+                    return Task.FromResult(new RunResult(RunState.Succeeded, "ok"));
+                }
+            };
+            var history = new HistoryStore(area.Root);
+            var crash = new CrashLogStore(area.Root);
+            var delivery = new StubNotificationHandler();
+            var runner = new WorkflowRunner(host, [adapter], new ToolUpdateCoordinator([], new ToolUpdateStateStore(area.Root)),
+                new WorkflowRunHistory(history, crash), history, crash, new NotificationService(new HttpClient(delivery)),
+                area.Root, CancellationToken.None);
+            var run = runner.RunManualAsync();
+            await waiting.Task.WaitAsync(TestTimeout);
+            Check(delivery.SendCount == 1 && host.Messages.Count == 0 && !run.IsCompleted,
+                "关闭确认期间应先发送结果通知并暂缓弹窗");
+            host.IsClosing = host.LifecycleLocked = closing;
+            decision.SetResult();
+            await run.WaitAsync(TestTimeout);
+            if (closing)
+                Check(host.Messages.Count == 0 && attempts == 1, "确认关闭后不应再弹窗或补做");
+            else
+                Check(host.Messages is [("运行提醒", true)] && attempts == 2
+                    && (await history.ReadAllAsync()).Any(record => record.State == RunState.Succeeded && record.ParentWorkflowRunId is not null),
+                    "取消关闭后应能通过运行提醒完成临时补做");
         }
     }
 
@@ -1468,7 +1548,13 @@ internal static class CoreReviewRegressionTests
     private sealed class StubWorkflowHost : IWorkflowRunHost
     {
         public AppSettings CurrentSettings { get; set; } = new();
-        public bool IsStartBlocked => IsClosePending || IsClosing;
+        public bool LifecycleLocked { get; set; }
+        public bool IsStartBlocked => LifecycleLocked || IsClosePending || IsClosing;
+        public Action? OnSave { get; set; }
+        public Func<Task>? CloseConfirmation { get; init; }
+        public int Rounds { get; private set; }
+        public bool AcceptRerun { get; init; }
+        public List<(string Title, bool OfferRerun)> Messages { get; } = [];
         public bool IsClosePending { get; set; }
         public bool IsClosing { get; set; }
         public bool HasShutdownStarted => false;
@@ -1476,14 +1562,20 @@ internal static class CoreReviewRegressionTests
         public List<string> Warnings { get; } = [];
         public int CloseCount { get; private set; }
 
-        public Task<AppSettings?> SaveSettingsForRunAsync() => Task.FromResult<AppSettings?>(CurrentSettings);
+        public Task<AppSettings?> SaveSettingsForRunAsync()
+        {
+            OnSave?.Invoke();
+            return Task.FromResult<AppSettings?>(CurrentSettings);
+        }
+        public Task WaitForCloseConfirmationAsync() => CloseConfirmation?.Invoke() ?? Task.CompletedTask;
         public AppSettings ReadCurrentRunPreferences() => CurrentSettings;
         public string? CheckDesktop(bool requireIdleForeground) => null;
         public Task<bool> WaitForCountdownAsync(IReadOnlyList<string> toolNames) => CountdownHandler?.Invoke() ?? Task.FromResult(true);
         public void InteractionChanged() { }
-        public void RoundStarting() { }
-        public void SummaryChanged() { }
-        public void QueueControlsChanged(bool canStop) { }
+        public void RoundStarting() => Rounds++;
+        public bool CanStop { get; private set; }
+        public void SummaryChanged() => Check(!CanStop, "队列结束后应在发送结果通知前禁用停止按钮");
+        public void QueueControlsChanged(bool canStop) => CanStop = canStop;
         public void SetStatus(string message, WorkflowRunTone tone) { }
         public void SetScheduledStatus(string message) { }
         public void OnToolStatus(ToolStatusUpdate update) { }
@@ -1498,14 +1590,11 @@ internal static class CoreReviewRegressionTests
         public void Close() => CloseCount++;
         public bool ShowMessage(string title, string message, bool warning, bool offerRerun = false)
         {
-            if (warning)
-            {
-                Warnings.Add(message);
-            }
-
-            return false;
+            Messages.Add((title, offerRerun));
+            if (warning) Warnings.Add(message);
+            return AcceptRerun && offerRerun;
         }
-        public IReadOnlyList<WorkflowTaskSetting> SelectRerunTasks(IReadOnlyList<WorkflowTaskSetting> tasks) => [];
+        public IReadOnlyList<WorkflowTaskSetting> SelectRerunTasks(IReadOnlyList<WorkflowTaskSetting> tasks) => tasks;
     }
 
     private sealed class FixedTestClock(DateTimeOffset utcNow) : TimeProvider

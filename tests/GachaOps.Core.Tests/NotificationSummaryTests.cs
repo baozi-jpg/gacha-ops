@@ -122,6 +122,7 @@ internal static class NotificationSummaryTests
         foreach (var (reason, brief) in new[]
         {
             ("找不到 MAA 程序：<installation>/MAA.exe", "程序不存在"),
+            ("MAA 尚未选择程序位置。", "未选择程序位置"),
             ("找不到 MAA 日志目录：<installation>/debug", "日志目录不存在"),
             ("找不到 BetterGI 配置目录。", "配置不存在"),
             ("MAA 配置不存在：test", "配置不存在"),

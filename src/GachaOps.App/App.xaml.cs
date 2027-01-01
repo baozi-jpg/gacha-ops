@@ -100,11 +100,7 @@ public partial class App : Application
             mainWindow.Show();
             ShutdownMode = ShutdownMode.OnMainWindowClose;
             _ = Task.Run(_crashLogStore.TryPrune);
-            _pipeListener = ScheduledInstancePipe.ListenAsync(PipeName, incoming => Dispatcher.BeginInvoke(() =>
-            {
-                if (!_pipeCancellation.IsCancellationRequested)
-                    _ = mainWindow.HandleScheduledRequestAsync(incoming, ScheduledDesktopGuard.Check());
-            }, DispatcherPriority.Background), _pipeCancellation.Token,
+            _pipeListener = ScheduledInstancePipe.ListenAsync(PipeName, mainWindow.PostScheduledRequest, _pipeCancellation.Token,
                 error => _crashLogStore.TryWrite("ScheduledListener", error));
             if (loadResult.RecoveredFromCorruptSettings)
             {
@@ -122,6 +118,12 @@ public partial class App : Application
             AppDialog.ShowModal(null, "GachaOps 启动失败", "请查看诊断日志。", AppDialogKind.Error);
             Shutdown();
         }
+    }
+
+    internal async Task StopScheduledPipeAsync()
+    {
+        _pipeCancellation.Cancel();
+        if (_pipeListener is { } listener) await listener;
     }
 
     protected override void OnExit(ExitEventArgs e)

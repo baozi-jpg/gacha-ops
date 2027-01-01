@@ -1136,7 +1136,7 @@
                                 <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
                                     <Button Content="重新扫描配置" Width="130" Click="RefreshProfilesButton_Click"
                                             Style="{StaticResource SecondaryButton}" />
-                                    <Button Content="连接检查" Width="108" Margin="10,0,0,0"
+                                    <Button x:Name="ValidateButton" Content="连接检查" Width="108" Margin="10,0,0,0"
                                             Click="ValidateButton_Click" Style="{StaticResource SecondaryButton}" />
                                 </StackPanel>
                             </StackPanel>

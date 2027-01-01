@@ -13,6 +13,7 @@ public interface IWorkflowRunHost
     bool HasShutdownStarted { get; }
 
     Task<AppSettings?> SaveSettingsForRunAsync();
+    Task WaitForCloseConfirmationAsync() => Task.CompletedTask;
     AppSettings ReadCurrentRunPreferences();
     string? CheckDesktop(bool requireIdleForeground);
     Task<bool> WaitForCountdownAsync(IReadOnlyList<string> toolNames);

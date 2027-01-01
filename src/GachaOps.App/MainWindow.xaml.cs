@@ -73,6 +73,7 @@ public partial class MainWindow : Window
     private bool _isLoadingSettings;
     private volatile bool _isClosing;
     private bool _isClosePending;
+    private TaskCompletionSource? _closeConfirmation;
     private bool _allowClose;
     private bool _isWorkflowLifecycleLocked;
     private bool _isShowingToolUpdateCompletion;
@@ -127,6 +128,8 @@ public partial class MainWindow : Window
 
         InitializeComponent();
         HistoryGrid.ItemsSource = _historyRows;
+        HistoryGrid.MouseDoubleClick += HistoryGrid_MouseDoubleClick;
+        HistoryGrid.PreviewKeyDown += HistoryGrid_PreviewKeyDown;
         ActivityListBox.ItemsSource = _activityItems;
         _workflow.WorkflowChanged += Workflow_WorkflowChanged;
         _isLoadingSettings = true;
@@ -237,7 +240,7 @@ public partial class MainWindow : Window
         var bypassInnerScroll = false;
         var overClosedComboBox = false;
         var element = e.OriginalSource as DependencyObject;
-        for (; element is not null; element = GetMouseWheelParent(element))
+        for (; element is not null; element = GetInputParent(element))
         {
             if (element is ComboBox comboBox)
             {
@@ -273,7 +276,7 @@ public partial class MainWindow : Window
         });
     }
 
-    private static DependencyObject? GetMouseWheelParent(DependencyObject element) => element switch
+    private static DependencyObject? GetInputParent(DependencyObject element) => element switch
     {
         Visual visual => VisualTreeHelper.GetParent(visual),
         FrameworkContentElement content => content.Parent,
@@ -310,7 +313,9 @@ public partial class MainWindow : Window
         {
             Dispatcher.BeginInvoke(() =>
             {
-                if (!_isClosing && TechnicalLogExpander.IsExpanded) AnimateTechnicalLog(expanded: true);
+                if (_isClosing || !TechnicalLogExpander.IsExpanded) return;
+                AnimateTechnicalLog(expanded: true);
+                if (LiveLogTextBox.SelectionLength == 0) LiveLogTextBox.ScrollToEnd();
             }, DispatcherPriority.Loaded);
         }
     }
@@ -421,27 +426,45 @@ public partial class MainWindow : Window
         }
 
         e.Cancel = true;
-        if (_isClosePending || _isClosing)
+        if (_isWorkflowLifecycleLocked || _isClosePending || _isClosing)
         {
             return;
         }
 
-        _isClosePending = true;
+        // A draft confirmation can stay open while a run finishes. Keep its result notifications active.
+        var closeConfirmation = HasScheduleChanges()
+            ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+        _closeConfirmation = closeConfirmation;
+        _isClosePending = closeConfirmation is null;
         _isWorkflowLifecycleLocked = true;
-        UpdateWorkflowInteractionState();
-        _workflowSaveTimer.Stop();
-        var settings = await SaveSettingsFromControlsAsync(SettingsCloseSaveFailureFooterText);
-        if (settings is null)
+        AppSettings? settings = null;
+        try
         {
-            _isClosePending = false;
-            _isWorkflowLifecycleLocked = false;
             UpdateWorkflowInteractionState();
-            return;
+            _workflowSaveTimer.Stop();
+            settings = await SaveSettingsFromControlsAsync(SettingsCloseSaveFailureFooterText);
+            if (settings is null || !ConfirmDiscardScheduleChanges()) return;
+
+            _isClosePending = true;
+            _isClosing = true;
+        }
+        finally
+        {
+            _closeConfirmation = null;
+            if (!_isClosing)
+            {
+                _isClosePending = false;
+                _isWorkflowLifecycleLocked = false;
+                UpdateWorkflowInteractionState();
+                if (settings is not null) ShowUnsavedScheduleEditor(focusHour: true);
+            }
+            closeConfirmation?.TrySetResult();
         }
 
-        _isClosing = true;
         _durationTimer.Stop();
         _appCancellation.Cancel();
+        if (Application.Current is App app) await app.StopScheduledPipeAsync();
+        await WaitForPendingScheduledRequestsAsync();
         await _runner.WaitForShutdownAsync();
 
         _allowClose = true;
@@ -591,12 +614,19 @@ public partial class MainWindow : Window
         if (CanAutoSaveSettings() && sender is CheckBox toggle)
         {
             var requested = toggle.IsChecked == true;
+            ToolId? tool = toggle == UseBetterGiCheckBox ? ToolId.BetterGi
+                : toggle == UseMaaCheckBox ? ToolId.Maa
+                : toggle == UseMaaEndCheckBox ? ToolId.MaaEnd : null;
+            if (!requested && tool is { } removed && !ConfirmToolRemoval(toggle, removed)) return;
             if (requested)
             {
-                Func<(int Count, string? Error)>? refresh = sender == UseBetterGiCheckBox ? RefreshBetterGiProfiles
-                    : sender == UseMaaCheckBox ? RefreshMaaProfiles
-                    : sender == UseMaaEndCheckBox ? RefreshMaaEndInstances
-                    : null;
+                Func<(int Count, string? Error)>? refresh = tool switch
+                {
+                    ToolId.BetterGi => RefreshBetterGiProfiles,
+                    ToolId.Maa => RefreshMaaProfiles,
+                    ToolId.MaaEnd => RefreshMaaEndInstances,
+                    _ => null
+                };
                 if (refresh is not null)
                 {
                     var result = RunWithSettingsAutoSaveSuppressed(refresh);
@@ -606,12 +636,17 @@ public partial class MainWindow : Window
                     }
                 }
             }
-            toggle.IsEnabled = false;
+            if (tool is not null) SetScheduleAndToolEditingEnabled(false);
+            else toggle.IsEnabled = false;
             try
             {
                 if (await SaveSettingsFromControlsAsync() is null) ApplySavedToggles(toggle);
             }
-            finally { toggle.IsEnabled = true; }
+            finally
+            {
+                if (tool is not null) SetScheduleAndToolEditingEnabled(true);
+                else toggle.IsEnabled = true;
+            }
         }
     }
 
@@ -946,10 +981,8 @@ public partial class MainWindow : Window
         {
             var result = adapter.Validate(preview);
             foreach (var issue in result.Issues) QueueLogLine(adapter.Id, issue);
-            var status = result.IsValid ? "可用"
-                : result.Issues.Any(issue => issue.Contains("已经在运行", StringComparison.Ordinal))
-                    ? "已在运行" : "请检查路径和配置";
-            return $"{(result.IsValid ? "✓" : "✗")} {ToolCatalog.Get(adapter.Id).Name}：{status}";
+            return result.IsValid ? $"✓ {ToolName(adapter.Id)}：可用"
+                : $"✗ {ToolName(adapter.Id)}{Environment.NewLine}" + string.Join(Environment.NewLine, result.Issues);
         }).ToArray();
 
         AppDialog.ShowModal(this, "连接检查",
@@ -1786,7 +1819,33 @@ public partial class MainWindow : Window
 
     private void HistoryRunDetailsButton_Click(object sender, RoutedEventArgs e)
     {
-        if (HistoryGrid.SelectedItem is not HistoryRow row) return;
+        if (HistoryGrid.SelectedItem is HistoryRow row) ShowHistoryDetails(row);
+    }
+
+    private void HistoryGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Left) return;
+        for (var element = e.OriginalSource as DependencyObject; element is not null && element != HistoryGrid;
+             element = GetInputParent(element))
+        {
+            if (element is Expander) return;
+            if (element is not DataGridRow { Item: HistoryRow row }) continue;
+            e.Handled = true;
+            ShowHistoryDetails(row);
+            return;
+        }
+    }
+
+    private void HistoryGrid_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter || Keyboard.Modifiers != ModifierKeys.None || e.OriginalSource is not DataGridCell
+            || HistoryGrid.SelectedItem is not HistoryRow row) return;
+        e.Handled = true;
+        if (!e.IsRepeat) ShowHistoryDetails(row);
+    }
+
+    private void ShowHistoryDetails(HistoryRow row)
+    {
         var records = row.Record.WorkflowRunId is { } id
             ? _historyRows.Select(item => item.Record).Where(record => record.WorkflowRunId == id).ToArray()
             : [row.Record];
@@ -1799,7 +1858,7 @@ public partial class MainWindow : Window
             + (record.ExitDetails is { } exitDetails ? exitDetails + Environment.NewLine : string.Empty)
             + string.Join(Environment.NewLine, record.LogExcerpt)));
         var version = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "未知";
-        AppDialog.ShowModal(this, "本轮历史详情", details, AppDialogKind.Information,
+        AppDialog.ShowModal(this, "选中轮次详情", details, AppDialogKind.Information,
             feedbackSummary: WorkflowRunSummary.FormatFeedbackSummary(version, records));
     }
 
@@ -1854,7 +1913,10 @@ public partial class MainWindow : Window
                 ? row : HistoryRow.From(record);
         }
         _historyRevision++;
+        var selectedId = (HistoryGrid.SelectedItem as HistoryRow)?.Record.Id;
         _historyRows.ReplaceAll(nextRows);
+        if (selectedId is not null)
+            HistoryGrid.SelectedItem = nextRows.FirstOrDefault(row => row.Record.Id == selectedId);
         UpdateHistoryEmptyState();
     }
 
@@ -2023,33 +2085,65 @@ public partial class MainWindow : Window
 
     private void AppendLogBatch(IReadOnlyList<string> batch)
     {
-        var trimmed = false;
+        var removedCharacters = 0;
         var appendedCharacters = 0;
         foreach (var line in batch)
         {
             while (_displayedLogLines.Count >= MaxDisplayedLogLines
                    || _displayedLogCharacters + line.Length > MaxDisplayedLogCharacters)
             {
-                _displayedLogCharacters -= _displayedLogLines.Dequeue().Length;
-                trimmed = true;
+                var length = _displayedLogLines.Dequeue().Length;
+                _displayedLogCharacters -= length;
+                removedCharacters += length;
             }
             _displayedLogLines.Enqueue(line);
             _displayedLogCharacters += line.Length;
             appendedCharacters += line.Length;
         }
 
+        var trimmed = removedCharacters > 0;
         _logBatchBuilder.Clear();
         _logBatchBuilder.EnsureCapacity(trimmed ? _displayedLogCharacters : appendedCharacters);
         var lines = trimmed ? (IEnumerable<string>)_displayedLogLines : batch;
         foreach (var line in lines) _logBatchBuilder.Append(line);
 
         var text = _logBatchBuilder.ToString();
-        if (trimmed) LiveLogTextBox.Text = text;
-        else LiveLogTextBox.AppendText(text);
-
-        if (TechnicalLogExpander.IsExpanded)
+        var log = LiveLogTextBox;
+        var left = log.HorizontalOffset;
+        var follow = log.SelectionLength == 0 && log.VerticalOffset + log.ViewportHeight >= log.ExtentHeight - 1;
+        if (trimmed)
         {
-            LiveLogTextBox.ScrollToEnd();
+            // A rolling buffer replaces the text. Anchor selection and viewport to the retained lines.
+            var start = Math.Max(0, log.SelectionStart - removedCharacters);
+            var end = Math.Max(0, log.SelectionStart + log.SelectionLength - removedCharacters);
+            var top = log.VerticalOffset;
+            if (!follow)
+            {
+                if (removedCharacters >= log.Text.Length) top = 0;
+                else
+                {
+                    var lineCount = log.LineCount;
+                    if (lineCount > 0)
+                    {
+                        var removedLines = log.GetLineIndexFromCharacterIndex(removedCharacters);
+                        if (removedLines > 0) top = Math.Max(0, top - removedLines * log.ExtentHeight / lineCount);
+                    }
+                }
+            }
+            log.Text = text;
+            if (end > start) log.Select(start, end - start);
+            if (!follow)
+            {
+                log.ScrollToVerticalOffset(top);
+                log.ScrollToHorizontalOffset(left);
+            }
+        }
+        else log.AppendText(text);
+
+        if (TechnicalLogExpander.IsExpanded && follow)
+        {
+            log.ScrollToEnd();
+            if (left > 0) log.ScrollToHorizontalOffset(left);
         }
         CopyLogButton.IsEnabled = true;
     }
