@@ -925,6 +925,7 @@
                     <Border Grid.Row="1" Style="{StaticResource CardBorderStyle}" ClipToBounds="True">
                         <Grid>
                             <DataGrid x:Name="HistoryGrid" IsReadOnly="True" AutoGenerateColumns="False"
+                                      MouseDoubleClick="HistoryGrid_MouseDoubleClick" PreviewKeyDown="HistoryGrid_PreviewKeyDown"
                                       CanUserAddRows="False" CanUserDeleteRows="False" CanUserReorderColumns="False"
                                       SelectionMode="Single" AlternationCount="2" RowHeight="NaN" MinRowHeight="52"
                                       EnableRowVirtualization="True" EnableColumnVirtualization="True"
@@ -1136,7 +1137,7 @@
                                 <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
                                     <Button Content="重新扫描配置" Width="130" Click="RefreshProfilesButton_Click"
                                             Style="{StaticResource SecondaryButton}" />
-                                    <Button Content="连接检查" Width="108" Margin="10,0,0,0"
+                                    <Button x:Name="ValidateButton" Content="连接检查" Width="108" Margin="10,0,0,0"
                                             Click="ValidateButton_Click" Style="{StaticResource SecondaryButton}" />
                                 </StackPanel>
                             </StackPanel>

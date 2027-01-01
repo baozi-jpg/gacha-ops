@@ -20,6 +20,7 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using GachaOps.App;
 using GachaOps.Core.Models;
+using GachaOps.Core.Services;
 
 internal static class PageScrollTests
 {
@@ -85,6 +86,14 @@ internal static class PageScrollTests
         var activity = (ListBox)window.FindName("ActivityListBox");
         var channels = new[] { "WorkflowChannel1ListBox", "WorkflowChannel2ListBox" }
             .Select(name => (ListBox)window.FindName(name)).ToArray();
+        var runHost = (IWorkflowRunHost)window;
+        var row = channels.SelectMany(channel => channel.Items.OfType<WorkflowTaskRow>()).First();
+        runHost.OnToolStatus(new(row.ToolId, RunState.Running, "running", DateTimeOffset.Now.AddMinutes(-1)));
+        runHost.OnToolStatus(new(row.ToolId, RunState.Failed, "failed"));
+        Check(row.Status == "失败" && row.Duration.Length > 0, "Previous result must be visible before a new round.");
+        runHost.RoundStarting();
+        Check(row.Status == "空闲" && row.Duration.Length == 0 && row.Message.Length == 0,
+            "A new round must clear previous results even for tools outside this run.");
         var expander = (Expander)window.FindName("TechnicalLogExpander");
         var log = (TextBox)window.FindName("LiveLogTextBox");
         Layout();
@@ -120,17 +129,66 @@ internal static class PageScrollTests
         Layout();
         Wheel(progressSource, -120);
         Check(overview.VerticalOffset > 0, "The page must scroll once the timeline reaches the bottom.");
-        log.Text = string.Join("\n", Enumerable.Range(0, 100));
+        for (var i = 0; i < 497; i++) runHost.OnToolLog(row.ToolId, $"entry-{i:D3}");
+        runHost.OnToolLog(row.ToolId, new string('x', 400) + "right-edge");
         Layout();
         var logScroll = Find<ScrollViewer>(log)!;
+        Check(logScroll.VerticalOffset > 0, "Technical log should follow new output initially.");
+        log.ScrollToHorizontalOffset(200);
+        Layout();
+        var left = log.HorizontalOffset;
+        runHost.OnToolLog(row.ToolId, "entry-498");
+        Layout();
+        Check(left > 0 && log.HorizontalOffset == left && log.VerticalOffset == logScroll.ScrollableHeight,
+            "Following appended output must preserve horizontal scrolling.");
+        logScroll.ScrollToTop();
+        Layout();
         var logSource = Find<ScrollContentPresenter>(log)!;
         var pageOffset = overview.VerticalOffset;
         Wheel(logSource, -120);
         Check(logScroll.VerticalOffset > 0 && overview.VerticalOffset == pageOffset, "Technical log must scroll first.");
+        var beforeAppend = logScroll.VerticalOffset;
+        runHost.OnToolLog(row.ToolId, "entry-499");
+        Layout();
+        Check(logScroll.VerticalOffset == beforeAppend, "New logs must not interrupt reading earlier output.");
+        log.Select(log.Text.IndexOf("entry-010", StringComparison.Ordinal), 9);
+        Layout();
+        var readingOffset = logScroll.VerticalOffset;
+        runHost.OnToolLog(row.ToolId, "more output");
+        Layout();
+        Check(log.SelectedText == "entry-010" && logScroll.VerticalOffset <= readingOffset
+            && logScroll.VerticalOffset > 0, "Rolling logs must preserve selection and reading position.");
+        log.Select(0, 0);
+        log.ScrollToEnd();
+        Layout();
+        log.ScrollToHorizontalOffset(left);
+        Layout();
+        runHost.OnToolLog(row.ToolId, "latest output");
+        Layout();
+        Check(logScroll.VerticalOffset == logScroll.ScrollableHeight && log.HorizontalOffset == left,
+            "Returning to the bottom must resume following without resetting horizontal position on trim.");
+        log.Select(log.Text.IndexOf("right-edge", StringComparison.Ordinal), "right-edge".Length);
+        Layout();
+        log.ScrollToHorizontalOffset(0);
+        Layout();
+        Check(log.HorizontalOffset == 0, "The right-hand selection should be scrolled off screen.");
+        runHost.OnToolLog(row.ToolId, "trim with selection");
+        Layout();
+        Check(log.SelectedText == "right-edge" && log.HorizontalOffset == 0,
+            "Restoring a selection after trimming must not scroll horizontally to the selection.");
+        log.Select(0, 0);
+        log.ScrollToVerticalOffset(250);
+        Layout();
+        Check(log.VerticalOffset > 0 && log.VerticalOffset < logScroll.ScrollableHeight, "Read above the tail before eviction.");
+        for (var i = 0; i < 520; i++) runHost.OnToolLog(row.ToolId, $"burst-{i:D3}");
+        Layout();
+        Check(log.VerticalOffset == 0 && !log.Text.Contains("right-edge") && log.Text.Contains("burst-020")
+            && log.Text.Contains("burst-519"), "Evicting the entire old buffer should anchor to the first retained line.");
         logScroll.ScrollToTop();
         Layout();
         UpFrom(logSource, overview, "Technical log at the top");
-        Console.WriteLine("PASS: overview wheel over both channels, short and long progress, and technical log");
+        Console.WriteLine("PASS: overview wheel, technical log horizontal scrolling, selection and full eviction");
+        CheckCollapsedLog(dispatcher, root);
 
         tabs.SelectedIndex = 1;
         Layout();
@@ -155,6 +213,54 @@ internal static class PageScrollTests
 
         tabs.SelectedIndex = 2;
         var history = (DataGrid)window.FindName("HistoryGrid");
+        var store = new HistoryStore(root);
+        try
+        {
+            var now = DateTimeOffset.Now;
+            var record = new RunRecord
+            {
+                ToolId = ToolId.Maa, ToolName = "MAA", StartedAt = now.AddMinutes(-2), EndedAt = now.AddMinutes(-1),
+                State = RunState.Failed, Message = "first result", WorkflowRunId = Guid.NewGuid()
+            };
+            void AddRecord(RunRecord item)
+            {
+                store.AppendAsync(item).GetAwaiter().GetResult();
+                var refresh = dispatcher.InvokeAsync(runHost.RefreshHistoryAsync).Task.Unwrap();
+                var timer = Stopwatch.StartNew();
+                while (!refresh.IsCompleted && timer.Elapsed < TimeSpan.FromSeconds(5)) Layout();
+                Check(refresh.IsCompletedSuccessfully, "Failed to load fixture history.");
+                Layout();
+            }
+            AddRecord(record);
+            history.SelectedIndex = 0;
+            AddRecord(record with { Id = Guid.NewGuid(), WorkflowRunId = Guid.NewGuid(), StartedAt = now,
+                EndedAt = now, Message = "second result" });
+            Check(history.SelectedIndex == 1, "Refreshing history must retain the selected record.");
+            var cell = Find<DataGridCell>(history.ItemContainerGenerator.ContainerFromIndex(1))!;
+            void CheckDetails(Action open)
+            {
+                var close = dispatcher.InvokeAsync(() =>
+                {
+                    var dialog = app.Windows.OfType<AppDialog>().Single();
+                    var text = ((TextBlock)dialog.FindName("DialogMessageText")).Text;
+                    dialog.DialogResult = false;
+                    return text;
+                }, DispatcherPriority.ApplicationIdle);
+                open();
+                Check(close.Task.IsCompletedSuccessfully && close.Result.Contains("first result")
+                    && !close.Result.Contains("second result"), "History shortcuts should show the intended round.");
+            }
+            CheckDetails(() => cell.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, host, 0, Key.Enter)
+                { RoutedEvent = Keyboard.PreviewKeyDownEvent }));
+            history.SelectedIndex = 0;
+            CheckDetails(() => history.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left)
+                { RoutedEvent = Control.MouseDoubleClickEvent, Source = cell }));
+            Console.WriteLine("PASS: history selection survives refresh and keyboard/mouse open the correct round");
+        }
+        finally
+        {
+            File.Delete(store.HistoryPath);
+        }
         ((UIElement)window.FindName("HistoryEmptyState")).Visibility = Visibility.Collapsed;
         history.ItemsSource = Enumerable.Range(0, 35).Select(index => new
         {
@@ -202,6 +308,34 @@ internal static class PageScrollTests
             Layout();
             return Find<ScrollViewer>(details)!;
         }
+    }
+
+    private static void CheckCollapsedLog(Dispatcher dispatcher, string root)
+    {
+        // A detached visual tree never raises MainWindow.Loaded, which guards the real expansion handler.
+        var window = new MainWindow(new AppSettings { WorkflowTasks = [] }, root, (_, _) => Task.CompletedTask,
+            _ => new(new System.Collections.Generic.HashSet<string>(), []))
+            { ShowInTaskbar = false, ShowActivated = false, Opacity = 0 };
+        window.Show();
+        dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        var expander = (Expander)window.FindName("TechnicalLogExpander");
+        var log = (TextBox)window.FindName("LiveLogTextBox");
+        Check(window.IsLoaded && !expander.IsExpanded, "The real window should start with the log collapsed.");
+        for (var i = 0; i < 100; i++) ((IWorkflowRunHost)window).OnToolLog(ToolId.Maa, $"collapsed-{i}");
+        dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        Check(log.Text.Contains("collapsed-99"), "Output should be buffered while collapsed.");
+        expander.IsExpanded = true;
+        var timer = Stopwatch.StartNew();
+        while (timer.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+            if (log.IsVisible && log.VerticalOffset > 0 && log.VerticalOffset + log.ViewportHeight >= log.ExtentHeight - 1) break;
+            Thread.Sleep(10);
+        }
+        Check(log.IsVisible && log.VerticalOffset > 0 && log.VerticalOffset + log.ViewportHeight >= log.ExtentHeight - 1,
+            "Expanding the log must scroll to the last line written while collapsed.");
+        window.Hide();
+        Console.WriteLine("PASS: real log expansion follows output accumulated while collapsed");
     }
 
     private static void CheckWorkflowTaskIcons(HwndSource host, Dispatcher dispatcher, string root)

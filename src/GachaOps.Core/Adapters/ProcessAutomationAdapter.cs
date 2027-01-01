@@ -22,7 +22,13 @@ public abstract class ProcessAutomationAdapter : IAutomationAdapter
     {
         var issues = new List<string>();
         var executablePath = GetExecutablePath(settings);
-        if (string.IsNullOrWhiteSpace(executablePath) || !File.Exists(executablePath))
+        var pathMissing = string.IsNullOrWhiteSpace(executablePath);
+        var executableExists = !pathMissing && File.Exists(executablePath);
+        if (pathMissing)
+        {
+            issues.Add($"{ToolCatalog.Get(Id).Name} 尚未选择程序位置。");
+        }
+        else if (!executableExists)
         {
             issues.Add($"找不到 {DisplayName} 程序：{executablePath}");
         }
@@ -32,7 +38,7 @@ public abstract class ProcessAutomationAdapter : IAutomationAdapter
             issues.Add($"{DisplayName} 已经在运行，为避免重复任务不会再次启动。");
         }
 
-        ValidateAdditional(settings, issues);
+        if (executableExists) ValidateAdditional(settings, issues);
         return issues.Count == 0 ? ValidationResult.Success() : new ValidationResult(false, issues);
     }
 

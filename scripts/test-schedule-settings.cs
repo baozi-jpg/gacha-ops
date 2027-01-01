@@ -63,10 +63,17 @@ internal static class ScheduleSettingsTests
         try
         {
             await CheckEditsAsync(root, store);
+            await CheckScheduledAdmissionAsync(root, store);
         }
         finally
         {
+            var historyPath = new HistoryStore(root).HistoryPath;
             File.Delete(store.SettingsPath);
+            if (File.Exists(historyPath)) File.Delete(historyPath);
+            File.Delete(Path.Combine(root, "scheduled-claims.json"));
+            File.Delete(Path.Combine(root, "scheduled-claims.json.lock"));
+            File.Delete(Path.Combine(root, "scheduled-runs.jsonl"));
+            File.Delete(Path.Combine(root, "notifications.jsonl"));
             if (File.Exists(crashPath)) File.Delete(crashPath);
         }
     }
@@ -75,6 +82,7 @@ internal static class ScheduleSettingsTests
     {
         var saved = new AppSettings
         {
+            MaaEndInstance = string.Empty,
             DailySchedules =
             [
                 new("08:00", ToolIds: [ToolId.Maa]),
@@ -96,6 +104,7 @@ internal static class ScheduleSettingsTests
         var failRegistration = false;
         var failMorningRegistration = false;
         var registrations = 0;
+        var uiThread = Thread.CurrentThread;
         var writes = 0;
         var completedWrites = 0;
         var window = new MainWindow(saved, root, async (settings, token) =>
@@ -115,6 +124,7 @@ internal static class ScheduleSettingsTests
         }, settings =>
         {
             registrations++;
+            Check(Thread.CurrentThread != uiThread, "计划任务同步不能阻塞界面线程");
             var onDisk = store.LoadAsync().GetAwaiter().GetResult().Settings;
             Check(onDisk.ScheduledLaunchEnabled == settings.ScheduledLaunchEnabled
                 && SameSchedules(onDisk.DailySchedules, settings.DailySchedules), "计划任务同步读取到本次已落盘的配置");
@@ -139,6 +149,36 @@ internal static class ScheduleSettingsTests
         var editor = Control<Border>("ScheduleEditor");
         var editorStatus = Control<TextBlock>("ScheduleEditorStatus");
         var initial = saved.DailySchedules.ToArray();
+        var useMaa = Control<CheckBox>("UseMaaCheckBox");
+        AnswerDialog(false, "取消使用", () => Toggle(useMaa, false), "08:00", "23:45", "停用");
+        Check(useMaa.IsChecked == true && writes == 0, "取消操作应保留工具和定时名单");
+        await CheckSavedAsync(initial, launchEnabled: false, expectedRegistrations: 0);
+
+        async Task<string> ValidateAsync()
+        {
+            var validation = window.Dispatcher.InvokeAsync(() =>
+            {
+                var dialog = Application.Current.Windows.OfType<AppDialog>().Single();
+                var message = ((TextBlock)dialog.FindName("DialogMessageText")).Text;
+                dialog.DialogResult = false;
+                return message;
+            }, DispatcherPriority.ApplicationIdle);
+            Click(Control<Button>("ValidateButton"));
+            return await validation;
+        }
+        var issues = await ValidateAsync();
+        Check(issues.Contains("BetterGI 尚未选择程序位置") && issues.Contains("MAA 尚未选择程序位置")
+            && issues.Contains("MaaEnd 尚未选择程序位置") && !issues.Contains("安装目录")
+            && !issues.Contains("配置") && !issues.Contains("实例"), "未选择路径时默认配置和空实例均只提示选择路径");
+        var maaPath = Control<TextBox>("MaaPathTextBox");
+        maaPath.Text = Path.Combine(root, "fixture.exe");
+        File.WriteAllBytes(maaPath.Text, []);
+        issues = await ValidateAsync();
+        File.Delete(maaPath.Text);
+        maaPath.Text = string.Empty;
+        Check(issues.Contains("找不到 MAA 配置文件") && !issues.Contains("MAA 尚未选择程序位置") && writes == 0,
+            "有效程序路径缺少配置文件时应报告配置问题且不写入设置");
+        Console.WriteLine("PASS: connection checks only report configuration problems for existing executables");
 
         bool showedSafeConfirmation = false;
         var dismissDialog = window.Dispatcher.InvokeAsync(() =>
@@ -328,13 +368,33 @@ internal static class ScheduleSettingsTests
         await CheckPendingEditAsync(useEnd, true, betterGi, 1, true,
             [new() { ToolId = ToolId.BetterGi }, new() { ToolId = ToolId.Maa }, new() { ToolId = ToolId.MaaEnd }]);
         Console.WriteLine("PASS: pending saves preserve workflow order, channels, enabled state and tool selection");
+        Check(Displayed().Single(item => item.Time == "08:00").ToolIds!.SequenceEqual([ToolId.Maa]),
+            "重新使用工具不能擅自恢复已移除的定时安排");
+        Click(add);
+        SetTime("09", "35");
+        var beforeClose = writes;
+        var host = (IWorkflowRunHost)window;
+        var confirmation = window.Dispatcher.InvokeAsync(() =>
+        {
+            var decision = host.WaitForCloseConfirmationAsync();
+            Check(host.IsStartBlocked && !host.IsClosePending && !decision.IsCompleted, "关闭确认应锁定启动但保留通知");
+            return decision;
+        }, DispatcherPriority.Loaded);
+        AnswerDialog(false, "放弃修改", window.Close, "新增时刻");
+        Check((await confirmation).IsCompletedSuccessfully && !host.IsStartBlocked && Control<TabItem>("SchedulePage").IsSelected
+            && panel.IsEnabled && editor.Visibility == Visibility.Visible
+            && Control<TextBox>("ScheduleMinute").Text == "35" && writes == beforeClose, "取消关闭后保留未保存时刻并允许继续编辑");
+        Click(cancelEdit);
+        Console.WriteLine("PASS: detailed validation, tool removal confirmation and unsaved schedule protection");
 
         async Task CheckPendingEditAsync(CheckBox toggle, bool selected, WorkflowTaskRow moved, int channel,
             bool enableMaa, WorkflowTaskSetting[] expected)
         {
             var before = completedWrites;
             pendingSave = new TaskCompletionSource();
-            Toggle(toggle, selected);
+            if (toggle == useEnd && !selected)
+                AnswerDialog(true, "取消使用", () => Toggle(toggle, selected), "08:00");
+            else Toggle(toggle, selected);
             Check(!toggle.IsEnabled && workflow.MoveToChannel(moved, channel, 0), "设置尚未保存时重排工作流");
             maa.IsEnabled = enableMaa;
             pendingSave.SetResult();
@@ -349,14 +409,15 @@ internal static class ScheduleSettingsTests
         IEnumerable<DailySchedule> Displayed() => list.Children.OfType<ContentPresenter>().Select(row => (DailySchedule)row.Content);
         void Remove(string time, bool confirm = true) =>
             AnswerDialog(confirm, "移除", () => Click(Row<Button>(time, button => Equals(button.ToolTip, "移除时刻"))));
-        void AnswerDialog(bool confirm, string action, Action click)
+        void AnswerDialog(bool confirm, string action, Action click, params string[] expected)
         {
             var handled = false;
             var answer = window.Dispatcher.InvokeAsync(() =>
             {
                 var dialog = Application.Current.Windows.OfType<AppDialog>().Single();
                 var primary = (Button)dialog.FindName("ConfirmButton");
-                handled = Equals(primary.Content, action) && !primary.IsDefault;
+                var message = ((TextBlock)dialog.FindName("DialogMessageText")).Text;
+                handled = Equals(primary.Content, action) && !primary.IsDefault && expected.All(text => message.Contains(text));
                 dialog.DialogResult = confirm;
             }, DispatcherPriority.ApplicationIdle);
             click();
@@ -395,6 +456,82 @@ internal static class ScheduleSettingsTests
             Check(launch.IsChecked == launchEnabled && disk.ScheduledLaunchEnabled == launchEnabled, "定时总开关在界面和磁盘一致");
             Check(registrations == expectedRegistrations, "只在设置落盘后同步");
         }
+    }
+
+    private sealed class ScheduleClock : TimeProvider
+    {
+        public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
+        public override DateTimeOffset GetUtcNow() => new(2026, 6, 1, 8, 0, 1, TimeSpan.Zero);
+    }
+
+    private static async Task CheckScheduledAdmissionAsync(string root, SettingsStore store)
+    {
+        var settings = new AppSettings
+        {
+            WorkflowTasks = [new() { ToolId = ToolId.Maa }],
+            DailySchedules = [new("08:00", ToolIds: [ToolId.Maa])]
+        };
+        await store.SaveAsync(settings);
+        var timeout = TimeSpan.FromSeconds(5);
+        var write = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var registering = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var window = new MainWindow(settings, root, async (value, token) =>
+        {
+            await write.Task.WaitAsync(token);
+            await store.SaveAsync(value, token);
+        }, value =>
+        {
+            if (value.ScheduledLaunchEnabled)
+            {
+                registering.SetResult();
+                registered.Task.WaitAsync(timeout).GetAwaiter().GetResult();
+            }
+            return ScheduledTaskRegistration.Reconcile(value, Path.Combine(root, "GachaOps.exe"), "test",
+                new Dictionary<string, XDocument>(), _ => { }, (_, _) => { });
+        }) { ShowInTaskbar = false, ShowActivated = false, Opacity = 0 };
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var clock = new ScheduleClock();
+        var runner = (WorkflowRunner)typeof(MainWindow).GetField("_runner", flags)!.GetValue(window)!;
+        typeof(WorkflowRunner).GetField("_scheduleClock", flags)!.SetValue(runner, clock);
+        window.Show();
+        await WaitForAsync(() => (bool)typeof(MainWindow).GetField("_initializationComplete", flags)!.GetValue(window)!);
+        var dismiss = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(10) };
+        dismiss.Tick += (_, _) =>
+        {
+            if (Application.Current.Windows.OfType<AppDialog>().FirstOrDefault(dialog => dialog.IsVisible) is { } dialog)
+                dialog.DialogResult = false;
+        };
+        dismiss.Start();
+        try
+        {
+            Toggle((CheckBox)window.FindName("ScheduledLaunchCheckBox"), true);
+            var request = window.HandleScheduledRequestAsync(new("08:00", false, clock.GetUtcNow()), null);
+            Check(!request.IsCompleted && !runner.IsBusy, "设置写入时不得以旧设置处理定时请求");
+            write.SetResult();
+            await registering.Task.WaitAsync(timeout);
+            Check(!request.IsCompleted && !runner.IsBusy, "后台注册尚未完成时不得判定注册状态不可用");
+            registered.SetResult();
+            await request.WaitAsync(timeout);
+            var record = (await new HistoryStore(root).ReadAllAsync()).Single();
+            Check(record.State == RunState.Failed && record.Message.Contains("尚未选择程序位置"),
+                "启用成功后应进入实际预检并因隔离环境无程序路径而停止，而不是跳过定时");
+
+            window.PostScheduledRequest(new("10:00", false, clock.GetUtcNow()));
+            var drain = (Task)typeof(MainWindow).GetMethod("WaitForPendingScheduledRequestsAsync", flags)!.Invoke(window, null)!;
+            Check(!drain.IsCompleted, "管道返回确认前必须同步记入尚未派发的请求");
+            await drain.WaitAsync(timeout);
+            Check(((TextBlock)window.FindName("ScheduleStatusText")).Text.Contains("10:00 已跳过"),
+                "排空请求应等待已接收的定时处理完毕");
+        }
+        finally
+        {
+            write.TrySetResult();
+            registered.TrySetResult();
+            dismiss.Stop();
+            window.Hide();
+        }
+        Console.WriteLine("PASS: scheduled requests wait for settings and registration, and queued requests drain before shutdown");
     }
 
     private static bool SameSchedules(IEnumerable<DailySchedule> actual, IEnumerable<DailySchedule> expected)

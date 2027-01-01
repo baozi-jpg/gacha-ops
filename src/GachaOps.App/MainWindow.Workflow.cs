@@ -15,6 +15,8 @@ public partial class MainWindow : IWorkflowRunHost
     Task<AppSettings?> IWorkflowRunHost.SaveSettingsForRunAsync() =>
         SaveSettingsFromControlsAsync(SettingsRunSaveFailureFooterText);
 
+    Task IWorkflowRunHost.WaitForCloseConfirmationAsync() => _closeConfirmation?.Task ?? Task.CompletedTask;
+
     AppSettings IWorkflowRunHost.ReadCurrentRunPreferences() => ReadNormalizedSettingsFromControls();
 
     string? IWorkflowRunHost.CheckDesktop(bool requireIdleForeground) =>
@@ -28,6 +30,8 @@ public partial class MainWindow : IWorkflowRunHost
     {
         LastRunDetailsButton.IsEnabled = false;
         ResetLiveLog();
+        foreach (var row in _workflow.Rows)
+            row.ApplyStatus(new(row.ToolId, RunState.Idle, string.Empty));
         _runningTools.Clear();
         UpdateDurationTimer();
         _activityItems.Clear();
@@ -78,7 +82,19 @@ public partial class MainWindow : IWorkflowRunHost
     {
         if (!_isClosePending && !_isClosing) RestoreWindowForInteraction();
     }
-    void IWorkflowRunHost.Close() => Close();
+    void IWorkflowRunHost.Close()
+    {
+        if (_isWorkflowLifecycleLocked || _isClosing) return;
+        if (!HasScheduleChanges())
+        {
+            Close();
+            return;
+        }
+
+        RestoreWindowForInteraction();
+        ShowUnsavedScheduleEditor(focusHour: false);
+        SetFooter("定时修改尚未保存，已保留窗口", RunStatePresentation.ToneWarningColor);
+    }
 
     bool IWorkflowRunHost.ShowMessage(string title, string message, bool warning, bool offerRerun) =>
         !_isClosePending && !_isClosing && AppDialog.ShowModal(this, title, message, warning ? AppDialogKind.Warning : AppDialogKind.Information,

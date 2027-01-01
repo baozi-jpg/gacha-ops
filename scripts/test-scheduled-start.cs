@@ -25,6 +25,9 @@ await WorkflowRunTests.CheckAsync("ordinary startup unchanged", false, true, nul
 await WorkflowRunTests.CheckAsync("skip survives notification failure", true, true, null, "桌面已锁定或会话状态无法确认", deliveryFails: true);
 await WorkflowRunTests.CheckAsync("skip survives history failure", true, true, null, "其他应用处于前台或前台状态无法确认", historyFails: true);
 await WorkflowRunTests.CheckAsync("countdown cancellation takes precedence", true, true, null, "桌面已锁定或会话状态无法确认", cancelCountdown: true);
+await WorkflowRunTests.CheckAsync("pending close blocks scheduled launch after countdown", true, true, null, null, closing: true);
+await WorkflowRunTests.CheckAsync("pending close blocks startup after countdown", false, true, null, null, closing: true);
+await WorkflowRunTests.CheckAsync("pending close blocks manual launch after preparation", false, false, null, null, closing: true);
 await WorkflowRunTests.CheckRerunAsync("automatic rerun succeeds after tool exits during countdown", RunState.Succeeded);
 await WorkflowRunTests.CheckRerunAsync("automatic rerun fails once", RunState.Failed);
 await WorkflowRunTests.CheckRerunAsync("automatic rerun blocked by running process", RunState.Succeeded, running: true);
@@ -160,19 +163,24 @@ sealed class WorkflowRunTests : IWorkflowRunHost, IDisposable
     }
 
     public static async Task CheckAsync(string name, bool scheduled, bool automatic, string? afterPreparation,
-        string? afterDelay, bool deliveryFails = false, bool historyFails = false, bool cancelCountdown = false)
+        string? afterDelay, bool deliveryFails = false, bool historyFails = false, bool cancelCountdown = false, bool closing = false)
     {
         using var fixture = new WorkflowRunTests(deliveryFails, historyFails)
         {
             Countdown = host =>
             {
                 if (afterDelay is not null) host.DesktopBlock = afterDelay == "allow" ? null : afterDelay;
+                if (closing) host.IsClosePending = true;
                 return !cancelCountdown;
             }
         };
         var tasks = new[] { ToolId.BetterGi, ToolId.Maa, ToolId.MaaEnd }.Select((id, index) =>
             new WorkflowTaskSetting { ToolId = id, IsEnabled = true, Channel = index == 2 ? 2 : 1 }).ToArray();
-        var adapters = tasks.Select(task => new FakeAdapter(task.ToolId, () => fixture.DesktopBlock = afterPreparation)).ToArray();
+        var adapters = tasks.Select(task => new FakeAdapter(task.ToolId, () =>
+        {
+            fixture.DesktopBlock = afterPreparation;
+            if (closing && !automatic) fixture.IsClosePending = true;
+        })).ToArray();
         fixture.CurrentSettings = new AppSettings {
             WorkflowTasks = tasks.ToList(), RunWorkflowOnStartup = automatic,
             ScheduledLaunchEnabled = scheduled, DailySchedules = [new(ScheduledTime, ToolIds: tasks.Select(task => task.ToolId).ToArray())],
@@ -184,13 +192,14 @@ sealed class WorkflowRunTests : IWorkflowRunHost, IDisposable
         else await fixture.Runner.RunManualAsync();
         var expectedBlock = automatic && afterDelay is not null
             ? afterDelay == "allow" ? null : afterDelay : afterPreparation;
-        var skipped = scheduled && expectedBlock is not null && !cancelCountdown;
-        Require(adapters.Sum(adapter => adapter.Starts) == (skipped || cancelCountdown ? 0 : tasks.Length),
-            name + ": unexpected task start count (must be zero when the desktop blocks).");
+        var cancelled = cancelCountdown || closing;
+        var skipped = scheduled && expectedBlock is not null && !cancelled;
+        Require(adapters.Sum(adapter => adapter.Starts) == (skipped || cancelled ? 0 : tasks.Length),
+            name + ": unexpected task start count.");
         Require(fixture.Countdowns == (automatic ? 1 : 0), name + ": countdown behavior changed.");
         Require(!fixture.Runner.IsBusy && !fixture.Runner.IsPreparing && !fixture.Runner.CanCancelPreparation,
             name + ": preparation state was not released.");
-        Require(fixture.DesktopChecks.SequenceEqual(scheduled && !cancelCountdown ? new[] { true } : []),
+        Require(fixture.DesktopChecks.SequenceEqual(scheduled && !cancelled ? new[] { true } : []),
             name + ": only scheduled runs do one strict desktop recheck after countdown.");
         var summary = fixture.Runner.LastSummary ?? throw new InvalidOperationException("Missing summary.");
         var records = fixture.RunHistory.GetRecords();
@@ -199,7 +208,7 @@ sealed class WorkflowRunTests : IWorkflowRunHost, IDisposable
             && records.All(record => record.WorkflowRunId == summary.WorkflowRunId && record.TaskExecutionId is not null)
             && tasks.All(task => records.Count(record => record.ToolId == task.ToolId && record.Channel == task.Channel) == 1),
             name + ": preserve one record per task, workflow identity and both channels.");
-        Require(records.All(record => record.State == (skipped ? RunState.Skipped : cancelCountdown ? RunState.Cancelled : RunState.Succeeded)),
+        Require(records.All(record => record.State == (skipped ? RunState.Skipped : cancelled ? RunState.Cancelled : RunState.Succeeded)),
             name + ": incorrect task outcome.");
         if (!historyFails)
             Require((await fixture.History.ReadAllAsync()).Count == tasks.Length, name + ": history must persist exactly once.");
@@ -235,13 +244,13 @@ sealed class WorkflowRunTests : IWorkflowRunHost, IDisposable
             if (deliveryFails) Require(fixture.Warnings[0].Contains("通知发送失败"), name + ": show notification failure locally.");
             if (historyFails) Require(fixture.Warnings[0].Contains("历史保存失败") && summary.Body.Contains("历史保存失败"), name + ": show history failure locally.");
         }
-        else if (!cancelCountdown)
+        else if (!cancelled)
         {
             Require(summary.Title == "GachaOps · 任务已完成" && fixture.Closes == 1, name + ": normal completion behavior changed.");
             var expectedTitles = scheduled ? new[] { "GachaOps · 已开始", "GachaOps · 任务已完成" } : ["GachaOps · 任务已完成"];
             Require(fixture.Notifications.Titles.SequenceEqual(expectedTitles), name + ": one start notice for scheduled runs only.");
         }
-        Require(fixture.Minimizes == (automatic ? 0 : 1), name + ": minimize only manual runs before the queue.");
+        Require(fixture.Minimizes == (automatic || cancelled ? 0 : 1), name + ": minimize only manual runs before the queue.");
         Console.WriteLine("PASS: " + name);
     }
 
