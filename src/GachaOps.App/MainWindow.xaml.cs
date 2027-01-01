@@ -128,6 +128,8 @@ public partial class MainWindow : Window
 
         InitializeComponent();
         HistoryGrid.ItemsSource = _historyRows;
+        HistoryGrid.MouseDoubleClick += HistoryGrid_MouseDoubleClick;
+        HistoryGrid.PreviewKeyDown += HistoryGrid_PreviewKeyDown;
         ActivityListBox.ItemsSource = _activityItems;
         _workflow.WorkflowChanged += Workflow_WorkflowChanged;
         _isLoadingSettings = true;

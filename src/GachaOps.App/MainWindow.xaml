@@ -925,7 +925,6 @@
                     <Border Grid.Row="1" Style="{StaticResource CardBorderStyle}" ClipToBounds="True">
                         <Grid>
                             <DataGrid x:Name="HistoryGrid" IsReadOnly="True" AutoGenerateColumns="False"
-                                      MouseDoubleClick="HistoryGrid_MouseDoubleClick" PreviewKeyDown="HistoryGrid_PreviewKeyDown"
                                       CanUserAddRows="False" CanUserDeleteRows="False" CanUserReorderColumns="False"
                                       SelectionMode="Single" AlternationCount="2" RowHeight="NaN" MinRowHeight="52"
                                       EnableRowVirtualization="True" EnableColumnVirtualization="True"
